@@ -12,8 +12,25 @@ android {
         applicationId = "com.example.savor"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.4.0"
+        versionCode = 5
+        versionName = "1.5.0"
+    }
+
+    val ciKeystorePath = System.getenv("SIGNING_KEYSTORE_PATH")
+    if (!ciKeystorePath.isNullOrBlank() && file(ciKeystorePath).exists()) {
+        signingConfigs {
+            create("ci") {
+                storeFile = file(ciKeystorePath)
+                storePassword = System.getenv("KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("KEY_ALIAS")
+                keyPassword = System.getenv("KEY_PASSWORD")
+            }
+        }
+        buildTypes {
+            getByName("debug") {
+                signingConfig = signingConfigs.getByName("ci")
+            }
+        }
     }
 
     compileOptions {

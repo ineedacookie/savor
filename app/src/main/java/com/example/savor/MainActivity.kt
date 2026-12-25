@@ -534,6 +534,33 @@ private fun SavorApp(
         settings.shoppingListJson = next.toJson()
         activeShopPart = activeShopPart.coerceAtMost(next.parts.lastIndex.coerceAtLeast(0))
     }
+    val importPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            val currentPlan = plan
+            val currentShopping = shopping
+            scope.launch {
+                exportStatus = try {
+                    val result = withContext(Dispatchers.IO) {
+                        val rawJson = requireNotNull(context.contentResolver.openInputStream(uri))
+                            .bufferedReader(Charsets.UTF_8).use { it.readText() }
+                        savorImport(rawJson, database, currentPlan, currentShopping)
+                    }
+                    recipes = withContext(Dispatchers.IO) { database.all() }
+                    bookNotes = withContext(Dispatchers.IO) { database.allNotes() }
+                    recipeBooks = withContext(Dispatchers.IO) { database.allBooks() }
+                    if (result.addedMeals > 0) savePlan(result.mergedPlan)
+                    result.updatedShopping?.let(::saveShopping)
+                    result.summaryMessage()
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: org.json.JSONException) {
+                    "Couldn’t read that backup file."
+                } catch (_: Exception) {
+                    "Couldn’t import the backup."
+                }
+            }
+        }
+    }
     fun startGuide(meal: Meal, from: String) {
         selectedMeal = meal
         guideStepIndex = meal.steps.indices.firstOrNull { it !in meal.checkedSteps } ?: 0
@@ -996,6 +1023,10 @@ private fun SavorApp(
                     onExport = {
                         exportStatus = ""
                         exportPicker.launch("savor-${LocalDate.now()}.json")
+                    },
+                    onImport = {
+                        exportStatus = ""
+                        importPicker.launch(arrayOf("application/json", "text/plain", "*/*"))
                     },
                     onExportBook = { showBookExportDialog = true }
                 )
@@ -2234,7 +2265,7 @@ private fun SettingsScreen(modifier: Modifier, hasGeminiKey: Boolean, prompt: St
                            onGeminiKeyChange: (String) -> Unit, onPromptChange: (String) -> Unit, onRefineTextChange: (String) -> Unit,
                            onServingsChange: (Int) -> Unit, onUseSharedTextChange: (Boolean) -> Unit, onRefine: () -> Unit,
                            familyMembers: List<FamilyMember>, onFamilyChange: (List<FamilyMember>) -> Unit,
-                           exportStatus: String, onExport: () -> Unit, onExportBook: () -> Unit) {
+                           exportStatus: String, onExport: () -> Unit, onImport: () -> Unit, onExportBook: () -> Unit) {
     var showModels by remember { mutableStateOf(false) }
     var editPrompt by remember { mutableStateOf(false) }
     var showRefine by remember { mutableStateOf(false) }
@@ -2299,6 +2330,7 @@ private fun SettingsScreen(modifier: Modifier, hasGeminiKey: Boolean, prompt: St
         }
         TextButton(onClick = onExportBook) { Text("Export formatted recipe book (Google Doc)") }
         TextButton(onClick = onExport) { Text("Export JSON backup (recipes, notes, plans, shopping)") }
+        TextButton(onClick = onImport) { Text("Import JSON backup (adds new items)") }
         if (exportStatus.isNotBlank()) Text(exportStatus, color = Muted, fontSize = 12.sp)
         if (status.isNotBlank() && status != "Done") Text(status, color = Muted, fontSize = 12.sp)
     }
