@@ -190,7 +190,7 @@ private fun SavorApp(
     var scanSummary by remember { mutableStateOf<String?>(null) }
     var scanJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var showBookExportDialog by remember { mutableStateOf(false) }
-    var pendingBookHtml by remember { mutableStateOf<String?>(null) }
+    var pendingBookDocx by remember { mutableStateOf<ByteArray?>(null) }
     val cookingView = LocalView.current
     val isCooking = screen == "Cook" || screen == "Guide" || (screen == "Chat" && chatReturnScreen in listOf("Cook", "Guide"))
     DisposableEffect(cookingView, isCooking) {
@@ -469,17 +469,17 @@ private fun SavorApp(
             }
         }
     }
-    val bookHtmlExportPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/html")) { uri ->
-        val html = pendingBookHtml
-        pendingBookHtml = null
-        if (uri != null && html != null) {
+    val bookDocxExportPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(DOCX_MIME_TYPE)) { uri ->
+        val bytes = pendingBookDocx
+        pendingBookDocx = null
+        if (uri != null && bytes != null) {
             scope.launch {
                 val msg = try {
                     withContext(Dispatchers.IO) {
                         val output = requireNotNull(context.contentResolver.openOutputStream(uri))
-                        output.bufferedWriter(Charsets.UTF_8).use { it.write(html) }
+                        output.use { it.write(bytes) }
                     }
-                    "Book saved! Open in Google Drive / Docs."
+                    "Document saved! Open with Google Docs."
                 } catch (error: CancellationException) {
                     throw error
                 } catch (_: Exception) {
@@ -1245,26 +1245,26 @@ private fun SavorApp(
             var includeIndex by remember { mutableStateOf(true) }
             AlertDialog(
                 onDismissRequest = { showBookExportDialog = false },
-                title = { Text("Export formatted book") },
+                title = { Text("Export Google Doc (.docx)") },
                 text = {
                     Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
-                            "Exporting ${exportRecipes.size} recipe(s) and ${exportNotes.size} note page(s) as a formatted HTML book for Google Docs.",
+                            "Exporting ${exportRecipes.size} recipe(s) and ${exportNotes.size} note page(s) as a formatted Word/Google Docs document (.docx).",
                             color = Muted, fontSize = 12.sp
                         )
                         OutlinedTextField(bookTitle, { bookTitle = it }, label = { Text("Book title") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                         OutlinedTextField(subtitle, { subtitle = it }, label = { Text("Subtitle") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { includeToc = !includeToc }) {
-                            Checkbox(includeToc, { includeToc = it }); Text("Table of Contents")
+                            Checkbox(includeToc, { includeToc = it }); Text("Table of Contents (chapters & start pages)")
                         }
                         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { includeNutrition = !includeNutrition }) {
                             Checkbox(includeNutrition, { includeNutrition = it }); Text("Approximate nutrition breakdown")
                         }
                         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { includeTips = !includeTips }) {
-                            Checkbox(includeTips, { includeTips = it }); Text("Tips, tricks & text-only note pages")
+                            Checkbox(includeTips, { includeTips = it }); Text("Tips & text-only note pages (at end)")
                         }
                         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { includeIndex = !includeIndex }) {
-                            Checkbox(includeIndex, { includeIndex = it }); Text("Alphabetical recipe index")
+                            Checkbox(includeIndex, { includeIndex = it }); Text("Recipe index (by chapter, A–Z at end)")
                         }
                     }
                 },
@@ -1272,18 +1272,23 @@ private fun SavorApp(
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         TextButton(onClick = {
                             val opts = BookExportOptions(bookTitle.ifBlank { "My Recipe Book" }, subtitle, includeToc, includeNutrition, includeTips, includeIndex)
-                            val html = exportBookHtml(exportRecipes, exportNotes, opts)
                             showBookExportDialog = false
-                            pendingBookHtml = html
                             val safe = bookTitle.trim().replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "recipe-book" }
-                            bookHtmlExportPicker.launch("$safe.html")
-                        }) { Text("Save file") }
+                            scope.launch {
+                                val bytes = withContext(Dispatchers.Default) { exportBookDocx(exportRecipes, exportNotes, opts) }
+                                pendingBookDocx = bytes
+                                bookDocxExportPicker.launch("$safe.docx")
+                            }
+                        }) { Text("Save .docx") }
                         Button(onClick = {
                             val opts = BookExportOptions(bookTitle.ifBlank { "My Recipe Book" }, subtitle, includeToc, includeNutrition, includeTips, includeIndex)
-                            val html = exportBookHtml(exportRecipes, exportNotes, opts)
                             showBookExportDialog = false
-                            shareBookHtmlToGoogleDocs(context, html, "${bookTitle.ifBlank { "recipe-book" }}.html")
-                        }) { Text("Share to Docs") }
+                            val safe = bookTitle.trim().replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "recipe-book" }
+                            scope.launch {
+                                val bytes = withContext(Dispatchers.Default) { exportBookDocx(exportRecipes, exportNotes, opts) }
+                                shareBookDocxToGoogleDocs(context, bytes, "$safe.docx")
+                            }
+                        }) { Text("Open in Docs") }
                     }
                 },
                 dismissButton = { TextButton(onClick = { showBookExportDialog = false }) { Text("Cancel") } }
