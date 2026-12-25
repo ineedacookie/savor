@@ -12,27 +12,58 @@ import androidx.compose.ui.unit.dp
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun RecipeFilterControls(filters: RecipeFilters, onChange: (RecipeFilters) -> Unit) {
+internal fun RecipeFilterControls(
+    filters: RecipeFilters,
+    availableCategories: List<String> = emptyList(),
+    availableTags: List<String> = emptyList(),
+    onChange: (RecipeFilters) -> Unit
+) {
     var menuOpen by remember { mutableStateOf(false) }
     var editingMetric by remember { mutableStateOf<RecipeMetric?>(null) }
     var editingSort by remember { mutableStateOf(false) }
-    Column {
-        Box {
-            OutlinedButton(onClick = { menuOpen = true }) { Text("Add filters") }
-            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                RecipeMetric.entries.forEach { metric ->
-                    DropdownMenuItem(text = { Text(metric.label) }, onClick = {
+    var editingCategory by remember { mutableStateOf(false) }
+    var editingTag by remember { mutableStateOf(false) }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Box {
+                OutlinedButton(onClick = { menuOpen = true }) { Text("Filter / Sort") }
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    DropdownMenuItem(text = { Text("Sort by") }, onClick = {
                         menuOpen = false
-                        editingMetric = metric
+                        editingSort = true
                     })
+                    if (availableCategories.isNotEmpty()) {
+                        DropdownMenuItem(text = { Text("Chapter / Category") }, onClick = {
+                            menuOpen = false
+                            editingCategory = true
+                        })
+                    }
+                    if (availableTags.isNotEmpty()) {
+                        DropdownMenuItem(text = { Text("Tag") }, onClick = {
+                            menuOpen = false
+                            editingTag = true
+                        })
+                    }
+                    HorizontalDivider()
+                    RecipeMetric.entries.forEach { metric ->
+                        DropdownMenuItem(text = { Text(metric.label) }, onClick = {
+                            menuOpen = false
+                            editingMetric = metric
+                        })
+                    }
                 }
-                DropdownMenuItem(text = { Text("Sort by") }, onClick = {
-                    menuOpen = false
-                    editingSort = true
-                })
             }
-        }
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(
+                selected = filters.favoritesOnly,
+                onClick = { onChange(filters.copy(favoritesOnly = !filters.favoritesOnly)) },
+                label = { Text("Favorites") }
+            )
+            filters.category?.let { cat ->
+                RemovableFilterTag("Chapter: $cat") { onChange(filters.copy(category = null)) }
+            }
+            filters.tag?.let { tag ->
+                RemovableFilterTag("#$tag") { onChange(filters.copy(tag = null)) }
+            }
             RecipeMetric.entries.forEach { metric ->
                 filters.ranges[metric]?.let { range ->
                     RemovableFilterTag(range.label(metric)) { onChange(filters.copy(ranges = filters.ranges - metric)) }
@@ -52,6 +83,44 @@ internal fun RecipeFilterControls(filters: RecipeFilters, onChange: (RecipeFilte
     if (editingSort) RecipeSortDialog(filters.sort ?: RecipeSort(), onDismiss = { editingSort = false }) { sort ->
         onChange(filters.copy(sort = sort))
         editingSort = false
+    }
+    if (editingCategory) {
+        AlertDialog(
+            onDismissRequest = { editingCategory = false },
+            title = { Text("Filter by chapter") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    availableCategories.forEach { cat ->
+                        TextButton(onClick = {
+                            onChange(filters.copy(category = cat))
+                            editingCategory = false
+                        }, modifier = Modifier.fillMaxWidth()) { Text(cat) }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { editingCategory = false }) { Text("Close") } }
+        )
+    }
+    if (editingTag) {
+        AlertDialog(
+            onDismissRequest = { editingTag = false },
+            title = { Text("Filter by tag") },
+            text = {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    availableTags.forEach { tag ->
+                        FilterChip(
+                            selected = filters.tag == tag,
+                            onClick = {
+                                onChange(filters.copy(tag = tag))
+                                editingTag = false
+                            },
+                            label = { Text("#$tag") }
+                        )
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { editingTag = false }) { Text("Close") } }
+        )
     }
 }
 
@@ -99,25 +168,47 @@ private fun RecipeRangeDialog(metric: RecipeMetric, range: RecipeRange?, onDismi
 private fun RecipeSortDialog(initial: RecipeSort, onDismiss: () -> Unit, onApply: (RecipeSort) -> Unit) {
     var sort by remember { mutableStateOf(initial) }
     var fieldsOpen by remember { mutableStateOf(false) }
+    val currentLabel = sort.metric?.label ?: sort.field.label
     AlertDialog(onDismissRequest = onDismiss, title = { Text("Sort by") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Box {
-                    OutlinedButton(onClick = { fieldsOpen = true }) { Text(sort.metric?.label ?: "Name") }
+                    OutlinedButton(onClick = { fieldsOpen = true }) { Text(currentLabel) }
                     DropdownMenu(expanded = fieldsOpen, onDismissRequest = { fieldsOpen = false }) {
-                        (listOf(null) + RecipeMetric.entries).forEach { metric ->
-                            DropdownMenuItem(text = { Text(metric?.label ?: "Name") }, onClick = {
+                        RecipeSortField.entries.forEach { field ->
+                            DropdownMenuItem(text = { Text(field.label) }, onClick = {
+                                sort = sort.copy(field = field, metric = null)
+                                fieldsOpen = false
+                            })
+                        }
+                        HorizontalDivider()
+                        RecipeMetric.entries.forEach { metric ->
+                            DropdownMenuItem(text = { Text(metric.label) }, onClick = {
                                 sort = sort.copy(metric = metric)
                                 fieldsOpen = false
                             })
                         }
                     }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(selected = !sort.descending, onClick = { sort = sort.copy(descending = false) },
-                        label = { Text(if (sort.metric == null) "A–Z" else "Low to high") })
-                    FilterChip(selected = sort.descending, onClick = { sort = sort.copy(descending = true) },
-                        label = { Text(if (sort.metric == null) "Z–A" else "High to low") })
+                if (sort.metric != null || sort.field != RecipeSortField.FAVORITES) {
+                    val ascLabel = when {
+                        sort.metric != null -> "Low to high"
+                        sort.field == RecipeSortField.NAME || sort.field == RecipeSortField.CATEGORY -> "A–Z"
+                        sort.field == RecipeSortField.RECENT -> "Newest first"
+                        else -> "Low to high"
+                    }
+                    val descLabel = when {
+                        sort.metric != null -> "High to low"
+                        sort.field == RecipeSortField.NAME || sort.field == RecipeSortField.CATEGORY -> "Z–A"
+                        sort.field == RecipeSortField.RECENT -> "Oldest first"
+                        else -> "High to low"
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(selected = !sort.descending, onClick = { sort = sort.copy(descending = false) },
+                            label = { Text(ascLabel) })
+                        FilterChip(selected = sort.descending, onClick = { sort = sort.copy(descending = true) },
+                            label = { Text(descLabel) })
+                    }
                 }
             }
         },

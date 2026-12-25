@@ -130,6 +130,7 @@ private fun SavorApp(
     var chatReturnScreen by remember { mutableStateOf("Recipes") }
     var visibleWeekStart by remember { mutableStateOf(LocalDate.now().with(java.time.DayOfWeek.MONDAY)) }
     var recipes by remember { mutableStateOf(database.all()) }
+    var bookNotes by remember { mutableStateOf(database.allNotes()) }
     var plan by remember { mutableStateOf(loadPlan(settings)) }
     var shopping by remember {
         mutableStateOf(runCatching { settings.shoppingListJson?.let(ShoppingListSnapshot::fromJson) }.getOrNull() ?: ShoppingListSnapshot())
@@ -174,7 +175,16 @@ private fun SavorApp(
     var useChatContext by remember { mutableStateOf(settings.useRecentChatContext) }
     var showChatMenu by remember { mutableStateOf(false) }
     var recipeToDelete by remember { mutableStateOf<Recipe?>(null) }
-    var attachedPhoto by remember { mutableStateOf<Uri?>(null) }
+    var noteToDelete by remember { mutableStateOf<BookNote?>(null) }
+    var attachedPhotos by remember { mutableStateOf<List<Uri>>(emptyList()) }
+    var showScanSetup by remember { mutableStateOf(false) }
+    var scanDefaultCategory by remember { mutableStateOf("") }
+    var scanProgress by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    var scanStats by remember { mutableStateOf("") }
+    var scanSummary by remember { mutableStateOf<String?>(null) }
+    var scanJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var showBookExportDialog by remember { mutableStateOf(false) }
+    var pendingBookHtml by remember { mutableStateOf<String?>(null) }
     val cookingView = LocalView.current
     val isCooking = screen == "Cook" || screen == "Guide" || (screen == "Chat" && chatReturnScreen in listOf("Cook", "Guide"))
     DisposableEffect(cookingView, isCooking) {
@@ -257,7 +267,76 @@ private fun SavorApp(
             Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
         }
     }
-    val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { attachedPhoto = it }
+    val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+        if (uris.isNotEmpty()) attachedPhotos = (attachedPhotos + uris).distinct()
+    }
+    val batchScanPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        if (!hasGeminiKey) {
+            status = "Add your Google AI Studio API key to continue."
+            settingsReturnScreen = screen
+            screen = "Settings"
+            return@rememberLauncherForActivityResult
+        }
+        scanJob?.cancel()
+        val defaultCat = scanDefaultCategory.trim()
+        scanJob = scope.launch {
+            var addedRecipes = 0
+            var addedNotes = 0
+            var skipped = 0
+            var errors = 0
+            val details = mutableListOf<String>()
+            scanProgress = 0 to uris.size
+            scanStats = "Starting…"
+            try {
+                uris.forEachIndexed { index, uri ->
+                    scanProgress = (index + 1) to uris.size
+                    scanStats = "Recipes: $addedRecipes · Notes: $addedNotes · Skipped: ${skipped + errors}"
+                    try {
+                        val (b64, mime) = encodeImage(context, uri)
+                        val result = client.scanBookPage(b64, mime, defaultCat)
+                        if (result.recipes.isNotEmpty()) {
+                            val (saved, existing) = withContext(Dispatchers.IO) { database.saveImported(result.recipes) }
+                            addedRecipes += saved.size
+                            if (existing.isNotEmpty()) skipped += existing.size
+                        }
+                        if (result.notes.isNotEmpty()) {
+                            withContext(Dispatchers.IO) {
+                                result.notes.forEach { database.saveNote(it) }
+                            }
+                            addedNotes += result.notes.size
+                        }
+                        if (result.recipes.isEmpty() && result.notes.isEmpty()) {
+                            skipped++
+                            result.skippedReason?.let { details += "Page ${index + 1}: $it" }
+                        }
+                        recipes = database.all()
+                        bookNotes = database.allNotes()
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        errors++
+                        details += "Page ${index + 1}: ${error.message ?: "Failed"}"
+                    }
+                }
+                scanSummary = buildString {
+                    append("Scanned ${uris.size} page(s).\n")
+                    append("• Recipes added: $addedRecipes\n")
+                    append("• Note / tips pages added: $addedNotes\n")
+                    if (skipped > 0) append("• Skipped / already saved: $skipped\n")
+                    if (errors > 0) append("• Errors: $errors\n")
+                    if (details.isNotEmpty()) {
+                        append("\nDetails:\n")
+                        append(details.take(8).joinToString("\n"))
+                    }
+                }
+            } finally {
+                scanProgress = null
+                scanStats = ""
+                scanJob = null
+            }
+        }
+    }
     var exportStatus by remember { mutableStateOf("") }
     val exportPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if (uri != null) {
@@ -266,7 +345,7 @@ private fun SavorApp(
             scope.launch {
                 exportStatus = try {
                     withContext(Dispatchers.IO) {
-                        val data = savorExport(database.all(), currentPlan, currentShopping)
+                        val data = savorExport(database.all(), currentPlan, currentShopping, database.allNotes())
                         val output = requireNotNull(context.contentResolver.openOutputStream(uri))
                         output.bufferedWriter(Charsets.UTF_8).use { it.write(data) }
                     }
@@ -276,6 +355,27 @@ private fun SavorApp(
                 } catch (_: Exception) {
                     "Couldn’t save the export."
                 }
+            }
+        }
+    }
+    val bookHtmlExportPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/html")) { uri ->
+        val html = pendingBookHtml
+        pendingBookHtml = null
+        if (uri != null && html != null) {
+            scope.launch {
+                val msg = try {
+                    withContext(Dispatchers.IO) {
+                        val output = requireNotNull(context.contentResolver.openOutputStream(uri))
+                        output.bufferedWriter(Charsets.UTF_8).use { it.write(html) }
+                    }
+                    "Book saved! Open in Google Drive / Docs."
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    "Couldn’t save the recipe book."
+                }
+                status = msg
+                exportStatus = msg
             }
         }
     }
@@ -358,8 +458,9 @@ private fun SavorApp(
         chatMessages = emptyList()
         chatDraft = ""
         inspectedRecipeDraft = null
-        attachedPhoto = null
+        attachedPhotos = emptyList()
         recipeToDelete = null
+        noteToDelete = null
         status = ""
     }
     fun openChat(from: String, cooking: CookingChatContext? = null) {
@@ -460,14 +561,14 @@ private fun SavorApp(
         }
         val draft = chatDraft.trim()
         val text = draft.ifBlank { if (importLinks) inspectedRecipeDraft.orEmpty() else "" }
-        val uri = attachedPhoto
-        if (text.isBlank() && uri == null) return
+        val uris = attachedPhotos
+        if (text.isBlank() && uris.isEmpty()) return
         val urls = recipeLinks(text)
-        if (urls.isNotEmpty() && uri != null) {
+        if (urls.isNotEmpty() && uris.isNotEmpty()) {
             status = "Send recipe links and photos in separate messages."
             return
         }
-        val question = text.ifBlank { "Please read the recipe in this photo and list its ingredients and steps." }
+        val question = text.ifBlank { "Please read the recipe or note in these photo(s) and list its details." }
         val previous = if (useChatContext) chatMessages else emptyList()
         val cooking = cookingChat?.takeIf {
             it.meal == selectedMeal && (it.stepIndex == null || it.stepIndex == guideStepIndex)
@@ -477,11 +578,13 @@ private fun SavorApp(
                 importLinks && urls.isNotEmpty() -> client.importRecipeLinks(urls, recipeLinkPattern.replace(question, "").trim())
                 urls.isNotEmpty() -> client.inspectRecipeLinks(urls, recipeLinkPattern.replace(question, "").trim())
                 else -> {
-                    val photo = uri?.let { encodeImage(context, it) }
-                    client.chat(question, previous, photo?.first, photo?.second ?: "image/jpeg",
+                    val encoded = uris.map { encodeImage(context, it) }
+                    client.chat(question, previous,
+                        images = encoded,
                         cookingContext = cooking,
                         onCookingRevision = cooking?.let { active -> { revised -> applyCookingRevision(active, revised) } },
                         onDeleteRequested = { recipeToDelete = it },
+                        onDeleteNoteRequested = { noteToDelete = it },
                         allowOnlineSearch = true,
                         foodLog = foodLog,
                         plannedMeals = plan,
@@ -489,11 +592,12 @@ private fun SavorApp(
                 }
             }
             val entry = if (importLinks) "Add recipes\n$question" else question
-            addChatMessages(ChatMessage("user", entry, photoAttached = uri != null), ChatMessage("model", answer))
+            addChatMessages(ChatMessage("user", entry, photoAttached = uris.isNotEmpty()), ChatMessage("model", answer))
             inspectedRecipeDraft = text.takeIf { urls.isNotEmpty() && !importLinks }
             if (chatDraft.trim() == draft) chatDraft = ""
-            if (attachedPhoto == uri) attachedPhoto = null
+            if (attachedPhotos == uris) attachedPhotos = emptyList()
             recipes = database.all()
+            bookNotes = database.allNotes()
         }
     }
     fun generateShoppingList() {
@@ -574,13 +678,13 @@ private fun SavorApp(
                             DropdownMenu(expanded = showChatMenu, onDismissRequest = { showChatMenu = false }) {
                                 DropdownMenuItem(
                                     text = { Text("New chat") },
-                                    enabled = !busy && (chatMessages.isNotEmpty() || chatDraft.isNotBlank() || attachedPhoto != null),
+                                    enabled = !busy && (chatMessages.isNotEmpty() || chatDraft.isNotBlank() || attachedPhotos.isNotEmpty()),
                                     onClick = { showChatMenu = false; resetChat() }
                                 )
                                 if (chatReturnScreen in listOf("Recipes", "Nutrition") && chatMessages.isEmpty() && savedChatMessages.isNotEmpty()) {
                                     DropdownMenuItem(
                                         text = { Text("Resume previous chat") },
-                                        enabled = !busy && chatDraft.isBlank() && attachedPhoto == null,
+                                        enabled = !busy && chatDraft.isBlank() && attachedPhotos.isEmpty(),
                                         onClick = { showChatMenu = false; chatMessages = savedChatMessages }
                                     )
                                 }
@@ -668,9 +772,18 @@ private fun SavorApp(
                     }
                 )
                 "Recipes" -> RecipesScreen(
-                    Modifier.padding(padding), recipes.filterNot { it.hasExcludedFoods() }, busy, status,
+                    Modifier.padding(padding), recipes, bookNotes, busy, status,
                     photoVersion, revealPhotoRecipeId, onTakePhoto = ::takeRecipePhoto,
                     onOpenGemini = { openChat("Recipes") },
+                    onScanBook = { showScanSetup = true },
+                    onExportBook = { showBookExportDialog = true },
+                    onEstimateNutrition = { missing ->
+                        runAi {
+                            val count = client.estimateMissingNutrition(missing)
+                            recipes = database.all()
+                            status = if (count > 0) "Estimated nutrition for $count recipe(s)." else "All recipes already have nutrition."
+                        }
+                    },
                     onFixRecipe = { recipe -> runAi { recipeFixPreview = recipe to client.fixRecipe(recipe) } },
                     onAddToPlan = { recipe, count -> recipeToPlan = recipe to count },
                     onStartCooking = { recipe, count ->
@@ -680,8 +793,14 @@ private fun SavorApp(
                         database.get(recipe.id)?.let { database.save(it.copy(rating = rating)) }
                         recipes = database.all()
                     },
+                    onToggleFavorite = { recipe ->
+                        database.get(recipe.id)?.let { database.save(it.copy(isFavorite = !it.isFavorite)) }
+                        recipes = database.all()
+                    },
                     onSave = { database.save(it); recipes = database.all() },
-                    onDelete = { database.delete(it.id); recipes = database.all() }
+                    onDelete = { database.delete(it.id); recipes = database.all() },
+                    onSaveNote = { database.saveNote(it); bookNotes = database.allNotes() },
+                    onDeleteNote = { database.deleteNote(it.id); bookNotes = database.allNotes() }
                 )
                 "Shop" -> ShoppingScreen(
                     Modifier.padding(padding), plan, selectedDates, shopping, busy, status,
@@ -699,14 +818,14 @@ private fun SavorApp(
                     onEditItem = { id, text -> saveShopping(shopping.editItem(id, text)) }
                 )
                 "Chat" -> ChatScreen(
-                    Modifier.padding(padding).imePadding(), chatMessages, chatDraft, attachedPhoto, busy, status,
+                    Modifier.padding(padding).imePadding(), chatMessages, chatDraft, attachedPhotos, busy, status,
                     isNutrition = chatReturnScreen == "Nutrition",
                     cookingLabel = cookingChat?.label,
                     onClearCookingContext = { cookingChat = null },
                     onDraftChange = { chatDraft = it },
                     onPickPhoto = { photoPicker.launch("image/*") },
-                    onRemovePhoto = { attachedPhoto = null },
-                    canImport = attachedPhoto == null && (recipeLinks(chatDraft).isNotEmpty() ||
+                    onRemovePhotos = { attachedPhotos = emptyList() },
+                    canImport = attachedPhotos.isEmpty() && (recipeLinks(chatDraft).isNotEmpty() ||
                         (chatDraft.isBlank() && inspectedRecipeDraft != null)),
                     onSaveCookingNote = cookingChat?.let { { answer ->
                         selectedMeal?.let { meal ->
@@ -744,7 +863,8 @@ private fun SavorApp(
                     onExport = {
                         exportStatus = ""
                         exportPicker.launch("savor-${LocalDate.now()}.json")
-                    }
+                    },
+                    onExportBook = { showBookExportDialog = true }
                 )
                 "Cook" -> selectedMeal?.let { meal ->
                     CookScreen(Modifier.padding(padding), meal, busy, status,
@@ -890,6 +1010,121 @@ private fun SavorApp(
                     }) { Text("Delete", color = Terracotta) }
                 },
                 dismissButton = { TextButton(onClick = { recipeToDelete = null }) { Text("Cancel") } }
+            )
+        }
+        if (screen == "Chat") noteToDelete?.let { note ->
+            AlertDialog(
+                onDismissRequest = { noteToDelete = null },
+                title = { Text("Delete note page?") },
+                text = { Text(note.title) },
+                confirmButton = {
+                    TextButton(onClick = {
+                        val deleted = database.deleteNote(note.id)
+                        bookNotes = database.allNotes()
+                        noteToDelete = null
+                        addChatMessages(ChatMessage("model", if (deleted) "Deleted note page ${note.title}." else "That note page is no longer saved."))
+                    }) { Text("Delete", color = Terracotta) }
+                },
+                dismissButton = { TextButton(onClick = { noteToDelete = null }) { Text("Cancel") } }
+            )
+        }
+        if (showScanSetup) {
+            AlertDialog(
+                onDismissRequest = { showScanSetup = false },
+                title = { Text("Scan recipe book pages") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("Select one or many photos from your recipe book. Gemini will extract recipes, tips & tricks, text-only note pages, and approximate nutrition.", color = Muted, fontSize = 13.sp)
+                        OutlinedTextField(
+                            value = scanDefaultCategory,
+                            onValueChange = { scanDefaultCategory = it },
+                            label = { Text("Default chapter / category (optional)") },
+                            placeholder = { Text("e.g. Desserts, Mains, Tips…") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        showScanSetup = false
+                        batchScanPicker.launch("image/*")
+                    }) { Text("Choose photos") }
+                },
+                dismissButton = { TextButton(onClick = { showScanSetup = false }) { Text("Cancel") } }
+            )
+        }
+        scanProgress?.let { (current, total) ->
+            AlertDialog(
+                onDismissRequest = {},
+                title = { Text("Scanning page $current of $total") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        LinearProgressIndicator(progress = { current.toFloat() / total.coerceAtLeast(1) }, modifier = Modifier.fillMaxWidth())
+                        Text(scanStats, color = Muted, fontSize = 13.sp)
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { scanJob?.cancel() }) { Text("Stop", color = Terracotta) }
+                }
+            )
+        }
+        scanSummary?.let { summary ->
+            AlertDialog(
+                onDismissRequest = { scanSummary = null },
+                title = { Text("Book scan complete") },
+                text = { Text(summary) },
+                confirmButton = { TextButton(onClick = { scanSummary = null }) { Text("Done") } }
+            )
+        }
+        if (showBookExportDialog) {
+            var bookTitle by remember { mutableStateOf("My Recipe Book") }
+            var subtitle by remember { mutableStateOf("Collected Recipes, Tips & Notes") }
+            var includeToc by remember { mutableStateOf(true) }
+            var includeNutrition by remember { mutableStateOf(true) }
+            var includeTips by remember { mutableStateOf(true) }
+            var includeIndex by remember { mutableStateOf(true) }
+            AlertDialog(
+                onDismissRequest = { showBookExportDialog = false },
+                title = { Text("Export formatted book") },
+                text = {
+                    Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Creates a formatted HTML book with headings, tables, and callouts that opens directly in Google Docs.", color = Muted, fontSize = 12.sp)
+                        OutlinedTextField(bookTitle, { bookTitle = it }, label = { Text("Book title") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(subtitle, { subtitle = it }, label = { Text("Subtitle") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { includeToc = !includeToc }) {
+                            Checkbox(includeToc, { includeToc = it }); Text("Table of Contents")
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { includeNutrition = !includeNutrition }) {
+                            Checkbox(includeNutrition, { includeNutrition = it }); Text("Approximate nutrition breakdown")
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { includeTips = !includeTips }) {
+                            Checkbox(includeTips, { includeTips = it }); Text("Tips, tricks & text-only note pages")
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { includeIndex = !includeIndex }) {
+                            Checkbox(includeIndex, { includeIndex = it }); Text("Alphabetical recipe index")
+                        }
+                    }
+                },
+                confirmButton = {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TextButton(onClick = {
+                            val opts = BookExportOptions(bookTitle.ifBlank { "My Recipe Book" }, subtitle, includeToc, includeNutrition, includeTips, includeIndex)
+                            val html = exportBookHtml(recipes, bookNotes, opts)
+                            showBookExportDialog = false
+                            pendingBookHtml = html
+                            val safe = bookTitle.trim().replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "recipe-book" }
+                            bookHtmlExportPicker.launch("$safe.html")
+                        }) { Text("Save file") }
+                        Button(onClick = {
+                            val opts = BookExportOptions(bookTitle.ifBlank { "My Recipe Book" }, subtitle, includeToc, includeNutrition, includeTips, includeIndex)
+                            val html = exportBookHtml(recipes, bookNotes, opts)
+                            showBookExportDialog = false
+                            shareBookHtmlToGoogleDocs(context, html, "${bookTitle.ifBlank { "recipe-book" }}.html")
+                        }) { Text("Share to Docs") }
+                    }
+                },
+                dismissButton = { TextButton(onClick = { showBookExportDialog = false }) { Text("Cancel") } }
             )
         }
     }
@@ -1172,112 +1407,259 @@ private fun Macro(label: String, value: String, unit: String) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun RecipesScreen(modifier: Modifier, recipes: List<Recipe>, busy: Boolean, status: String,
-                          photoVersion: Int, revealPhotoRecipeId: Long?, onTakePhoto: (Long) -> Unit,
-                          onOpenGemini: () -> Unit, onRate: (Recipe, Int) -> Unit,
-                          onFixRecipe: (Recipe) -> Unit,
-                          onAddToPlan: (Recipe, Int) -> Unit,
-                          onStartCooking: (Recipe, Int) -> Unit,
-                          onSave: (Recipe) -> Unit, onDelete: (Recipe) -> Unit) {
+private fun RecipesScreen(
+    modifier: Modifier,
+    recipes: List<Recipe>,
+    bookNotes: List<BookNote>,
+    busy: Boolean,
+    status: String,
+    photoVersion: Int,
+    revealPhotoRecipeId: Long?,
+    onTakePhoto: (Long) -> Unit,
+    onOpenGemini: () -> Unit,
+    onScanBook: () -> Unit,
+    onExportBook: () -> Unit,
+    onEstimateNutrition: (List<Recipe>) -> Unit,
+    onRate: (Recipe, Int) -> Unit,
+    onToggleFavorite: (Recipe) -> Unit,
+    onFixRecipe: (Recipe) -> Unit,
+    onAddToPlan: (Recipe, Int) -> Unit,
+    onStartCooking: (Recipe, Int) -> Unit,
+    onSave: (Recipe) -> Unit,
+    onDelete: (Recipe) -> Unit,
+    onSaveNote: (BookNote) -> Unit,
+    onDeleteNote: (BookNote) -> Unit
+) {
     var expandedRecipes by remember { mutableStateOf(setOf<Long>()) }
+    var expandedNotes by remember { mutableStateOf(setOf<Long>()) }
     LaunchedEffect(revealPhotoRecipeId) {
         revealPhotoRecipeId?.let { expandedRecipes = expandedRecipes + it }
     }
     var editing by remember { mutableStateOf<Recipe?>(null) }
     var adding by remember { mutableStateOf(false) }
+    var editingNote by remember { mutableStateOf<BookNote?>(null) }
+    var addingNote by remember { mutableStateOf(false) }
+    var showAddMenu by remember { mutableStateOf(false) }
+    var bookTab by remember { mutableStateOf("All") } // "All", "Recipes", "Notes"
     var filters by remember { mutableStateOf(RecipeFilters()) }
     var showSearch by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
     var servingCounts by remember { mutableStateOf(emptyMap<Long, Int>()) }
+
+    val availableCategories = remember(recipes) {
+        val cats = recipes.mapNotNull { it.category.trim().takeIf(String::isNotEmpty) }.distinct().sorted()
+        if (recipes.any { it.category.isBlank() } && cats.isNotEmpty()) cats + "Uncategorized" else cats
+    }
+    val availableTags = remember(recipes) {
+        recipes.flatMap { it.tags }.map(String::trim).filter(String::isNotEmpty).distinct().sorted()
+    }
     val visibleRecipes = remember(recipes, query, filters) { filters.applyTo(recipes, query) }
+    val visibleNotes = remember(bookNotes, query, filters) {
+        filterBookNotes(bookNotes, query, section = filters.category?.takeIf { it != "Uncategorized" }, tag = filters.tag)
+    }
+    val missingNutritionRecipes = remember(recipes) {
+        recipes.filter { r -> r.ingredients.isNotEmpty() && (nutritionFields - r.nutritionValues().keys).isNotEmpty() }
+    }
+
     if (adding || editing != null) androidx.compose.ui.window.Dialog(onDismissRequest = { adding = false; editing = null }) {
         Surface(shape = RoundedCornerShape(20.dp), color = Panel, modifier = Modifier.fillMaxWidth().heightIn(max = 650.dp)) {
             RecipeEditor(editing, onSave = { onSave(it); adding = false; editing = null },
                 onDelete = { onDelete(it); adding = false; editing = null }, onDismiss = { adding = false; editing = null })
         }
     }
+    if (addingNote || editingNote != null) androidx.compose.ui.window.Dialog(onDismissRequest = { addingNote = false; editingNote = null }) {
+        Surface(shape = RoundedCornerShape(20.dp), color = Panel, modifier = Modifier.fillMaxWidth().heightIn(max = 650.dp)) {
+            BookNoteEditor(editingNote, onSave = { onSaveNote(it); addingNote = false; editingNote = null },
+                onDelete = { onDeleteNote(it); addingNote = false; editingNote = null }, onDismiss = { addingNote = false; editingNote = null })
+        }
+    }
+
     LazyColumn(modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("${recipes.size} saved", color = Muted, modifier = Modifier.weight(1f))
-                if (recipes.isNotEmpty()) IconButton(onClick = {
+                Text("${recipes.size} recipes · ${bookNotes.size} notes", color = Muted, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                if (recipes.isNotEmpty() || bookNotes.isNotEmpty()) IconButton(onClick = {
                     showSearch = !showSearch
                     if (!showSearch) query = ""
                 }) { Icon(if (showSearch) Icons.Default.Close else Icons.Default.Search,
-                    contentDescription = if (showSearch) "Close search" else "Search recipes", tint = Olive) }
-                IconButton(onClick = { adding = true }) { Icon(Icons.Default.Add, contentDescription = "Add recipe", tint = Olive) }
-                IconButton(enabled = !busy, onClick = onOpenGemini) { Icon(Icons.Default.AutoAwesome, contentDescription = "Ask Gemini", tint = Olive) }
+                    contentDescription = if (showSearch) "Close search" else "Search book", tint = Olive) }
+                IconButton(enabled = !busy, onClick = onScanBook) {
+                    Icon(Icons.Default.PhotoLibrary, contentDescription = "Scan book pages", tint = Olive)
+                }
+                IconButton(enabled = !busy && (recipes.isNotEmpty() || bookNotes.isNotEmpty()), onClick = onExportBook) {
+                    Icon(Icons.Default.Description, contentDescription = "Export Google Doc", tint = Olive)
+                }
+                Box {
+                    IconButton(onClick = { showAddMenu = true }) {
+                        Icon(Icons.Default.Add, contentDescription = "Add to book", tint = Olive)
+                    }
+                    DropdownMenu(expanded = showAddMenu, onDismissRequest = { showAddMenu = false }) {
+                        DropdownMenuItem(text = { Text("Add recipe") }, onClick = { showAddMenu = false; adding = true })
+                        DropdownMenuItem(text = { Text("Add text page / note") }, onClick = { showAddMenu = false; addingNote = true })
+                    }
+                }
+                IconButton(enabled = !busy, onClick = onOpenGemini) {
+                    Icon(Icons.Default.AutoAwesome, contentDescription = "Chat with book", tint = Olive)
+                }
             }
         }
-        if (showSearch && recipes.isNotEmpty()) item {
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("All" to "All", "Recipes" to "Recipes (${visibleRecipes.size})", "Notes" to "Notes & Tips (${visibleNotes.size})").forEach { (key, label) ->
+                    FilterChip(selected = bookTab == key, onClick = { bookTab = key }, label = { Text(label) })
+                }
+            }
+        }
+        if (showSearch && (recipes.isNotEmpty() || bookNotes.isNotEmpty())) item {
             OutlinedTextField(query, { query = it }, modifier = Modifier.fillMaxWidth(),
-                label = { Text("Recipe or ingredient") }, singleLine = true)
+                label = { Text("Search recipes, ingredients, tips, notes…") }, singleLine = true)
         }
         if (recipes.isNotEmpty()) item {
-            RecipeFilterControls(filters, onChange = { filters = it })
+            RecipeFilterControls(filters, availableCategories, availableTags, onChange = { filters = it })
+        }
+        if (missingNutritionRecipes.isNotEmpty()) item {
+            TextButton(enabled = !busy, onClick = { onEstimateNutrition(missingNutritionRecipes) },
+                contentPadding = PaddingValues(horizontal = 0.dp, vertical = 2.dp)) {
+                Icon(Icons.Default.AutoAwesome, null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Estimate approx nutrition for ${missingNutritionRecipes.size} recipe(s)", fontSize = 12.sp)
+            }
         }
         if (status.isNotBlank() && status != "Done") item { Text(status, color = Muted, fontSize = 13.sp) }
-        if (visibleRecipes.isEmpty()) item { Text(if (recipes.isEmpty()) "Your recipe collection is empty. Add a recipe to get started." else "No recipes match these filters.", color = Muted, modifier = Modifier.padding(vertical = 12.dp)) }
-        items(visibleRecipes, key = { it.id }) { recipe ->
-            val expanded = recipe.id in expandedRecipes
-            val estimated = recipe.estimatedNutrition
-            val nutrition = recipe.nutritionValues()
-            Column(Modifier.fillMaxWidth().clickable {
-                expandedRecipes = if (expanded) expandedRecipes - recipe.id else expandedRecipes + recipe.id
-            }.padding(vertical = 10.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text(recipe.title, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                        val protein = estimated.nutritionSummary(nutrition, "protein" to "g protein")
-                        Text(listOf(protein, recipe.cuisine).filter(String::isNotBlank).joinToString(" · "),
-                            color = Muted, fontSize = 12.sp)
-                    }
-                    Icon(if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, contentDescription = if (expanded) "Collapse recipe" else "Expand recipe", tint = Muted)
-                }
-                if (expanded) {
-                    Spacer(Modifier.height(8.dp))
-                    key(photoVersion) { RecipePhoto(recipe.id, recipe.title) }
-                    TextButton(onClick = { onTakePhoto(recipe.id) }, enabled = !busy) {
-                        Icon(Icons.Default.PhotoCamera, contentDescription = null)
-                        Spacer(Modifier.width(6.dp))
-                        Text("Take photo")
-                    }
-                    val summary = estimated.nutritionSummary(nutrition, "calories" to "kcal", "carbs" to "g carbs",
-                        "fat" to "g fat", "fiber" to "g fiber")
-                    if (summary.isNotEmpty()) Text(summary, color = Muted, fontSize = 12.sp)
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Servings", color = Muted, fontSize = 12.sp)
-                        IconButton(onClick = { servingCounts = servingCounts + (recipe.id to ((servingCounts[recipe.id] ?: recipe.servings) - 1).coerceAtLeast(1)) }) { Text("−") }
-                        Text("${servingCounts[recipe.id] ?: recipe.servings}")
-                        IconButton(onClick = { servingCounts = servingCounts + (recipe.id to ((servingCounts[recipe.id] ?: recipe.servings) + 1)) }) { Text("+") }
-                        Spacer(Modifier.weight(1f))
-                        TextButton(onClick = { editing = recipe }) { Text("Edit") }
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Ingredients", fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                        TextButton(enabled = !busy, onClick = { onFixRecipe(recipe) }) { Text("Fix recipe") }
-                    }
-                    recipe.ingredients.forEach { Text("• ${it.scaleIngredient(recipe.servings, servingCounts[recipe.id] ?: recipe.servings)}", fontSize = 13.sp, color = Muted) }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Method", fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                        if (recipe.ingredients.isNotEmpty() && recipe.steps.isNotEmpty()) TextButton(enabled = !busy, onClick = {
-                            onAddToPlan(recipe, servingCounts[recipe.id] ?: recipe.servings)
-                        }) { Text("Add to plan") }
-                        if (recipe.steps.isNotEmpty()) TextButton(onClick = {
-                            onStartCooking(recipe, servingCounts[recipe.id] ?: recipe.servings)
-                        }) { Text("Cook") }
-                    }
-                    recipe.steps.forEachIndexed { index, step -> Text("${index + 1}. $step", fontSize = 13.sp, color = Muted, modifier = Modifier.padding(vertical = 2.dp)) }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Rating", color = Muted, fontSize = 12.sp)
-                        (1..5).forEach { star -> IconButton(onClick = { onRate(recipe, star) }, modifier = Modifier.size(32.dp)) {
-                            Icon(if (star <= recipe.rating) Icons.Default.Star else Icons.Default.StarBorder, "Rate $star", tint = Terracotta)
-                        } }
+
+        if (recipes.isEmpty() && bookNotes.isEmpty()) item {
+            Surface(color = Panel, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Your recipe book is empty", fontWeight = FontWeight.SemiBold)
+                    Text("Tap the gallery icon above to scan dozens or hundreds of cookbook photos at once, tap + to add a recipe or text-only note page, or tap ✨ to chat with Gemini.", color = Muted, fontSize = 13.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(onClick = onScanBook, enabled = !busy) { Text("Scan book pages") }
+                        TextButton(onClick = { addingNote = true }) { Text("Add note page") }
                     }
                 }
             }
-            HorizontalDivider(color = PanelRaised)
+        }
+
+        if (bookTab != "Recipes" && visibleNotes.isNotEmpty()) {
+            item { Text("Notes & Tips Pages", color = Terracotta, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, modifier = Modifier.padding(top = 4.dp)) }
+            items(visibleNotes, key = { "note-${it.id}" }) { note ->
+                val expanded = note.id in expandedNotes
+                Surface(color = Panel, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth().clickable {
+                    expandedNotes = if (expanded) expandedNotes - note.id else expandedNotes + note.id
+                }) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(note.title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Ink)
+                                val meta = listOfNotNull(
+                                    note.section,
+                                    note.pageNumber?.let { "p. $it" },
+                                    if (note.isPinned) "Pinned" else null,
+                                    note.tags.takeIf { it.isNotEmpty() }?.joinToString(" ") { "#$it" }
+                                ).joinToString(" · ")
+                                Text(meta, color = Muted, fontSize = 12.sp)
+                            }
+                            IconButton(onClick = { editingNote = note }) {
+                                Icon(Icons.Default.Edit, contentDescription = "Edit note", tint = Muted, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                        Text(note.content, color = Muted, fontSize = 13.sp, maxLines = if (expanded) Int.MAX_VALUE else 3)
+                    }
+                }
+            }
+        }
+
+        if (bookTab != "Notes") {
+            if (visibleRecipes.isEmpty() && (recipes.isNotEmpty() || bookNotes.isNotEmpty())) item {
+                Text("No recipes match these filters.", color = Muted, modifier = Modifier.padding(vertical = 12.dp))
+            }
+            items(visibleRecipes, key = { "recipe-${it.id}" }) { recipe ->
+                val expanded = recipe.id in expandedRecipes
+                val estimated = recipe.estimatedNutrition
+                val nutrition = recipe.nutritionValues()
+                Column(Modifier.fillMaxWidth().clickable {
+                    expandedRecipes = if (expanded) expandedRecipes - recipe.id else expandedRecipes + recipe.id
+                }.padding(vertical = 10.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(recipe.title, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                            val cal = estimated.nutritionSummary(nutrition, "calories" to "kcal", "protein" to "g protein")
+                            val time = recipe.totalTimeMinutes.takeIf { it > 0 }?.let { "${it}m" }
+                            val page = recipe.pageNumber?.let { "p. $it" }
+                            Text(listOfNotNull(recipe.category.takeIf(String::isNotBlank), page, time, cal.takeIf(String::isNotBlank), recipe.cuisine.takeIf(String::isNotBlank))
+                                .joinToString(" · "), color = Muted, fontSize = 12.sp)
+                        }
+                        IconButton(onClick = { onToggleFavorite(recipe) }) {
+                            Icon(if (recipe.isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                                contentDescription = "Toggle favorite", tint = if (recipe.isFavorite) Terracotta else Muted)
+                        }
+                        Icon(if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                            contentDescription = if (expanded) "Collapse recipe" else "Expand recipe", tint = Muted)
+                    }
+                    if (expanded) {
+                        Spacer(Modifier.height(8.dp))
+                        key(photoVersion) { RecipePhoto(recipe.id, recipe.title) }
+                        if (recipe.tags.isNotEmpty()) {
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(bottom = 4.dp)) {
+                                recipe.tags.forEach { tag ->
+                                    AssistChip(onClick = { filters = filters.copy(tag = tag) }, label = { Text("#$tag", fontSize = 11.sp) })
+                                }
+                            }
+                        }
+                        TextButton(onClick = { onTakePhoto(recipe.id) }, enabled = !busy) {
+                            Icon(Icons.Default.PhotoCamera, contentDescription = null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Take photo")
+                        }
+                        val summary = estimated.nutritionSummary(nutrition, "calories" to "kcal", "protein" to "g protein",
+                            "carbs" to "g carbs", "fat" to "g fat", "fiber" to "g fiber")
+                        if (summary.isNotEmpty()) Text(summary, color = Muted, fontSize = 12.sp)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("Servings", color = Muted, fontSize = 12.sp)
+                            IconButton(onClick = { servingCounts = servingCounts + (recipe.id to ((servingCounts[recipe.id] ?: recipe.servings) - 1).coerceAtLeast(1)) }) { Text("−") }
+                            Text("${servingCounts[recipe.id] ?: recipe.servings}")
+                            IconButton(onClick = { servingCounts = servingCounts + (recipe.id to ((servingCounts[recipe.id] ?: recipe.servings) + 1)) }) { Text("+") }
+                            Spacer(Modifier.weight(1f))
+                            TextButton(onClick = { editing = recipe }) { Text("Edit") }
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("Ingredients", fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                            TextButton(enabled = !busy, onClick = { onFixRecipe(recipe) }) { Text("Fix recipe") }
+                        }
+                        recipe.ingredients.forEach { Text("• ${it.scaleIngredient(recipe.servings, servingCounts[recipe.id] ?: recipe.servings)}", fontSize = 13.sp, color = Muted) }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("Method", fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                            if (recipe.ingredients.isNotEmpty() && recipe.steps.isNotEmpty()) TextButton(enabled = !busy, onClick = {
+                                onAddToPlan(recipe, servingCounts[recipe.id] ?: recipe.servings)
+                            }) { Text("Add to plan") }
+                            if (recipe.steps.isNotEmpty()) TextButton(onClick = {
+                                onStartCooking(recipe, servingCounts[recipe.id] ?: recipe.servings)
+                            }) { Text("Cook") }
+                        }
+                        recipe.steps.forEachIndexed { index, step -> Text("${index + 1}. $step", fontSize = 13.sp, color = Muted, modifier = Modifier.padding(vertical = 2.dp)) }
+                        if (recipe.tips.isNotBlank()) {
+                            Surface(color = PanelRaised, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth().padding(top = 6.dp)) {
+                                Column(Modifier.padding(10.dp)) {
+                                    Text("Tips & Tricks", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Terracotta)
+                                    Text(recipe.tips, fontSize = 13.sp, color = Ink)
+                                }
+                            }
+                        }
+                        if (recipe.note.isNotBlank()) {
+                            Text("Notes: ${recipe.note}", fontSize = 12.sp, color = Muted, modifier = Modifier.padding(top = 4.dp))
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("Rating", color = Muted, fontSize = 12.sp)
+                            (1..5).forEach { star -> IconButton(onClick = { onRate(recipe, star) }, modifier = Modifier.size(32.dp)) {
+                                Icon(if (star <= recipe.rating) Icons.Default.Star else Icons.Default.StarBorder, "Rate $star", tint = Terracotta)
+                            } }
+                        }
+                    }
+                }
+                HorizontalDivider(color = PanelRaised)
+            }
         }
     }
 }
@@ -1287,7 +1669,7 @@ private fun ChatScreen(
     modifier: Modifier,
     messages: List<ChatMessage>,
     draft: String,
-    photo: Uri?,
+    photos: List<Uri>,
     busy: Boolean,
     status: String,
     isNutrition: Boolean,
@@ -1295,7 +1677,7 @@ private fun ChatScreen(
     onClearCookingContext: () -> Unit,
     onDraftChange: (String) -> Unit,
     onPickPhoto: () -> Unit,
-    onRemovePhoto: () -> Unit,
+    onRemovePhotos: () -> Unit,
     canImport: Boolean,
     onSaveCookingNote: ((String) -> Unit)?,
     onImport: () -> Unit,
@@ -1308,7 +1690,7 @@ private fun ChatScreen(
     Column(modifier.fillMaxSize()) {
         if (messages.isEmpty()) {
             val hint = if (isNutrition) "Try “Log one Snickers bar.”"
-                else "Ask about a recipe, share a photo, or paste a recipe link."
+                else "Ask about your recipe book, update recipes or note pages, attach photos, or paste a recipe link."
             Text(hint, color = Muted, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp))
         }
         LazyColumn(
@@ -1330,7 +1712,7 @@ private fun ChatScreen(
                             if (message.photoAttached) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                                     Icon(Icons.Default.Image, null, tint = Muted, modifier = Modifier.size(17.dp))
-                                    Text("Photo attached", color = Muted, fontSize = 11.sp)
+                                    Text("Photo(s) attached", color = Muted, fontSize = 11.sp)
                                 }
                             }
                             val text = remember(message) {
@@ -1364,24 +1746,24 @@ private fun ChatScreen(
                 if (canImport) {
                     TextButton(onClick = onImport, enabled = !busy) { Text("Add recipes") }
                 }
-                if (photo != null) {
+                if (photos.isNotEmpty()) {
                     Row(Modifier.fillMaxWidth().padding(bottom = 5.dp), verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Default.Image, null, tint = Olive, modifier = Modifier.size(18.dp))
-                        Text("Photo ready to send", color = Muted, fontSize = 12.sp, modifier = Modifier.weight(1f).padding(start = 6.dp))
-                        IconButton(onClick = onRemovePhoto, modifier = Modifier.size(32.dp)) { Icon(Icons.Default.Close, "Remove photo", tint = Muted) }
+                        Text("${photos.size} photo(s) ready to send", color = Muted, fontSize = 12.sp, modifier = Modifier.weight(1f).padding(start = 6.dp))
+                        IconButton(onClick = onRemovePhotos, modifier = Modifier.size(32.dp)) { Icon(Icons.Default.Close, "Remove photos", tint = Muted) }
                     }
                 }
                 Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    IconButton(onClick = onPickPhoto, enabled = !busy) { Icon(Icons.Default.AttachFile, "Attach a photo", tint = Olive) }
+                    IconButton(onClick = onPickPhoto, enabled = !busy) { Icon(Icons.Default.AttachFile, "Attach photos", tint = Olive) }
                     OutlinedTextField(
                         value = draft,
                         onValueChange = onDraftChange,
                         modifier = Modifier.weight(1f),
-                        placeholder = { Text(if (isNutrition) "Log food or ask about nutrition…" else "Ask about a recipe…") },
+                        placeholder = { Text(if (isNutrition) "Log food or ask about nutrition…" else "Chat with your recipe book…") },
                         maxLines = 4,
                         shape = RoundedCornerShape(18.dp)
                     )
-                    IconButton(onClick = onSend, enabled = !busy && (draft.isNotBlank() || photo != null)) {
+                    IconButton(onClick = onSend, enabled = !busy && (draft.isNotBlank() || photos.isNotEmpty())) {
                         Icon(Icons.AutoMirrored.Filled.Send, "Send to Gemini", tint = Olive)
                     }
                 }
@@ -1545,7 +1927,7 @@ private fun SettingsScreen(modifier: Modifier, hasGeminiKey: Boolean, prompt: St
                            onGeminiKeyChange: (String) -> Unit, onPromptChange: (String) -> Unit, onRefineTextChange: (String) -> Unit,
                            onServingsChange: (Int) -> Unit, onUseSharedTextChange: (Boolean) -> Unit, onRefine: () -> Unit,
                            familyMembers: List<FamilyMember>, onFamilyChange: (List<FamilyMember>) -> Unit,
-                           exportStatus: String, onExport: () -> Unit) {
+                           exportStatus: String, onExport: () -> Unit, onExportBook: () -> Unit) {
     var showModels by remember { mutableStateOf(false) }
     var editPrompt by remember { mutableStateOf(false) }
     var showRefine by remember { mutableStateOf(false) }
@@ -1608,7 +1990,8 @@ private fun SettingsScreen(modifier: Modifier, hasGeminiKey: Boolean, prompt: St
             Text("Use shared text in plan generation", modifier = Modifier.weight(1f), color = Muted)
             Switch(checked = useSharedText, onCheckedChange = onUseSharedTextChange)
         }
-        TextButton(onClick = onExport) { Text("Export recipes, plans, and shopping") }
+        TextButton(onClick = onExportBook) { Text("Export formatted recipe book (Google Doc)") }
+        TextButton(onClick = onExport) { Text("Export JSON backup (recipes, notes, plans, shopping)") }
         if (exportStatus.isNotBlank()) Text(exportStatus, color = Muted, fontSize = 12.sp)
         if (status.isNotBlank() && status != "Done") Text(status, color = Muted, fontSize = 12.sp)
     }

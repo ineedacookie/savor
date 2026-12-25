@@ -5,6 +5,14 @@ import org.json.JSONObject
 
 internal const val importedRecipeNotePrefix = "Imported from "
 
+internal val defaultBookCategories = listOf(
+    "Breakfast", "Appetizers", "Soups & Salads", "Mains", "Sides", "Desserts", "Sauces & Basics", "Drinks"
+)
+
+internal val defaultNoteSections = listOf(
+    "Tips & Tricks", "Foreword", "Conversions & Charts", "Kitchen Notes", "Substitutions"
+)
+
 data class Recipe(
     val id: Long = 0,
     val title: String,
@@ -20,7 +28,28 @@ data class Recipe(
     val rating: Int = 0,
     val note: String = "",
     val estimatedNutrition: Set<String> = emptySet(),
-    val reportedZeroNutrition: Set<String> = emptySet()
+    val reportedZeroNutrition: Set<String> = emptySet(),
+    val category: String = "",
+    val tags: List<String> = emptyList(),
+    val prepTimeMinutes: Int = 0,
+    val cookTimeMinutes: Int = 0,
+    val tips: String = "",
+    val pageNumber: Int? = null,
+    val isFavorite: Boolean = false,
+    val createdAt: Long = 0L
+) {
+    val totalTimeMinutes: Int get() = prepTimeMinutes + cookTimeMinutes
+}
+
+data class BookNote(
+    val id: Long = 0,
+    val title: String,
+    val section: String = "Tips & Tricks",
+    val content: String,
+    val pageNumber: Int? = null,
+    val tags: List<String> = emptyList(),
+    val isPinned: Boolean = false,
+    val updatedAt: Long = 0L
 )
 
 data class Meal(

@@ -1,3 +1,4 @@
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
     <cache-path name="recipe_camera" path="recipe-camera/" />
+    <cache-path name="book_exports" path="book-exports/" />
 </paths>
