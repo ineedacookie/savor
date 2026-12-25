@@ -48,6 +48,37 @@ data class Recipe(
     val bookId: Long? = null
 ) {
     val totalTimeMinutes: Int get() = prepTimeMinutes + cookTimeMinutes
+
+    fun mergeWith(other: Recipe): Recipe {
+        val mergedIngredients = (ingredients + other.ingredients.filter { it !in ingredients })
+        val mergedSteps = (steps + other.steps.filter { it !in steps })
+        val mergedTips = listOf(tips, other.tips).map(String::trim).filter(String::isNotBlank).distinct().joinToString("\n\n")
+        val mergedNote = listOf(note, other.note).map(String::trim).filter(String::isNotBlank).distinct().joinToString("\n\n")
+        val mergedTags = (tags + other.tags).map(String::trim).filter(String::isNotBlank).distinct()
+
+        val thisNut = nutritionValues()
+        val otherNut = other.nutritionValues()
+        val reportedFromOther = otherNut.filterKeys { it !in other.estimatedNutrition }
+        val estimatedFill = otherNut.filterKeys { it in other.estimatedNutrition && it !in thisNut }
+
+        return copy(
+            category = category.ifBlank { other.category },
+            cuisine = if (cuisine.isBlank() || cuisine.equals("Other", true)) other.cuisine.ifBlank { cuisine } else cuisine,
+            servings = if (servings > 0) servings else other.servings.coerceAtLeast(1),
+            ingredients = mergedIngredients,
+            steps = mergedSteps,
+            tips = mergedTips,
+            note = mergedNote,
+            tags = mergedTags,
+            prepTimeMinutes = if (prepTimeMinutes > 0) prepTimeMinutes else other.prepTimeMinutes,
+            cookTimeMinutes = if (cookTimeMinutes > 0) cookTimeMinutes else other.cookTimeMinutes,
+            pageNumber = pageNumber ?: other.pageNumber,
+            rating = maxOf(rating, other.rating),
+            isFavorite = isFavorite || other.isFavorite,
+            bookId = bookId ?: other.bookId
+        ).withNutrition(reportedFromOther, estimated = false)
+            .withNutrition(estimatedFill, estimated = true)
+    }
 }
 
 data class BookNote(
@@ -60,7 +91,25 @@ data class BookNote(
     val isPinned: Boolean = false,
     val updatedAt: Long = 0L,
     val bookId: Long? = null
-)
+) {
+    fun mergeWith(other: BookNote): BookNote {
+        val mergedContent = listOf(content, other.content)
+            .map(String::trim)
+            .filter(String::isNotBlank)
+            .distinct()
+            .joinToString("\n\n")
+        val mergedTags = (tags + other.tags).map(String::trim).filter(String::isNotBlank).distinct()
+        return copy(
+            section = section.ifBlank { other.section },
+            content = mergedContent,
+            pageNumber = pageNumber ?: other.pageNumber,
+            tags = mergedTags,
+            isPinned = isPinned || other.isPinned,
+            bookId = bookId ?: other.bookId,
+            updatedAt = System.currentTimeMillis()
+        )
+    }
+}
 
 data class Meal(
     val id: String,

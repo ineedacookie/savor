@@ -182,6 +182,9 @@ private fun SavorApp(
     var attachedPhotos by remember { mutableStateOf<List<Uri>>(emptyList()) }
     var showScanSetup by remember { mutableStateOf(false) }
     var scanDefaultCategory by remember { mutableStateOf("") }
+    var scanAutoMergePages by remember { mutableStateOf(true) }
+    var scanCombineSelectedAsOne by remember { mutableStateOf(false) }
+    var scanSortByFilename by remember { mutableStateOf(true) }
     var scanProgress by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     var scanStats by remember { mutableStateOf("") }
     var scanSummary by remember { mutableStateOf<String?>(null) }
@@ -273,8 +276,8 @@ private fun SavorApp(
     val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
         if (uris.isNotEmpty()) attachedPhotos = (attachedPhotos + uris).distinct()
     }
-    val batchScanPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
-        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+    val batchScanPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { rawUris ->
+        if (rawUris.isEmpty()) return@rememberLauncherForActivityResult
         if (!hasGeminiKey) {
             status = "Add your Google AI Studio API key to continue."
             settingsReturnScreen = screen
@@ -283,8 +286,17 @@ private fun SavorApp(
         }
         scanJob?.cancel()
         val defaultCat = scanDefaultCategory.trim()
+        val autoMerge = scanAutoMergePages
+        val combineAsOne = scanCombineSelectedAsOne
+        val sortByName = scanSortByFilename
         scanJob = scope.launch {
+            val uris = if (sortByName && rawUris.size > 1) {
+                withContext(Dispatchers.IO) {
+                    rawUris.sortedWith { a, b -> naturalNameCompare(uriDisplayName(context, a), uriDisplayName(context, b)) }
+                }
+            } else rawUris
             var addedRecipes = 0
+            var mergedPages = 0
             var addedNotes = 0
             var skipped = 0
             var errors = 0
@@ -292,39 +304,135 @@ private fun SavorApp(
             scanProgress = 0 to uris.size
             scanStats = "Starting…"
             try {
-                uris.forEachIndexed { index, uri ->
-                    scanProgress = (index + 1) to uris.size
-                    scanStats = "Recipes: $addedRecipes · Notes: $addedNotes · Skipped: ${skipped + errors}"
-                    try {
-                        val (b64, mime) = encodeImage(context, uri)
-                        val result = client.scanBookPage(b64, mime, defaultCat, scanTargetBookId)
-                        if (result.recipes.isNotEmpty()) {
-                            val (saved, existing) = withContext(Dispatchers.IO) { database.saveImported(result.recipes) }
-                            addedRecipes += saved.size
-                            if (existing.isNotEmpty()) skipped += existing.size
-                        }
-                        if (result.notes.isNotEmpty()) {
-                            withContext(Dispatchers.IO) {
-                                result.notes.forEach { database.saveNote(it) }
+                if (combineAsOne) {
+                    val chunks = uris.chunked(5)
+                    var processed = 0
+                    chunks.forEachIndexed { chunkIdx, chunk ->
+                        processed += chunk.size
+                        scanProgress = processed to uris.size
+                        scanStats = "Combining ${chunk.size} photo(s)… Recipes: $addedRecipes · Notes: $addedNotes"
+                        try {
+                            val encoded = chunk.map { encodeImage(context, it) }
+                            val result = client.scanBookPages(encoded, defaultCat, scanTargetBookId)
+                            if (result.recipes.isNotEmpty()) {
+                                val (saved, existing) = withContext(Dispatchers.IO) { database.saveImported(result.recipes) }
+                                addedRecipes += saved.size
+                                if (existing.isNotEmpty()) skipped += existing.size
                             }
-                            addedNotes += result.notes.size
+                            if (result.notes.isNotEmpty()) {
+                                withContext(Dispatchers.IO) { result.notes.forEach { database.saveNote(it) } }
+                                addedNotes += result.notes.size
+                            }
+                            if (result.recipes.isEmpty() && result.notes.isEmpty()) {
+                                skipped++
+                                result.skippedReason?.let { details += "Spread ${chunkIdx + 1}: $it" }
+                            }
+                            recipes = database.all()
+                            bookNotes = database.allNotes()
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (error: Exception) {
+                            errors++
+                            details += "Spread ${chunkIdx + 1}: ${error.message ?: "Failed"}"
                         }
-                        if (result.recipes.isEmpty() && result.notes.isEmpty()) {
-                            skipped++
-                            result.skippedReason?.let { details += "Page ${index + 1}: $it" }
+                    }
+                } else {
+                    var lastSavedRecipe: Recipe? = null
+                    var lastSavedNote: BookNote? = null
+                    uris.forEachIndexed { index, uri ->
+                        scanProgress = (index + 1) to uris.size
+                        scanStats = "Recipes: $addedRecipes · Merged: $mergedPages · Notes: $addedNotes · Skipped: ${skipped + errors}"
+                        try {
+                            val (b64, mime) = encodeImage(context, uri)
+                            val result = client.scanBookPage(
+                                imageBase64 = b64,
+                                imageMimeType = mime,
+                                defaultCategory = defaultCat,
+                                defaultBookId = scanTargetBookId,
+                                previousRecipe = if (autoMerge) lastSavedRecipe else null,
+                                previousNote = if (autoMerge) lastSavedNote else null
+                            )
+                            var handledPage = false
+                            if (autoMerge && result.recipeContinuation != null && lastSavedRecipe != null) {
+                                val cont = result.recipeContinuation
+                                val contRecipe = Recipe(
+                                    title = lastSavedRecipe!!.title,
+                                    ingredients = cont.ingredients,
+                                    steps = cont.steps,
+                                    tips = cont.tips,
+                                    note = cont.note,
+                                    tags = cont.tags,
+                                    prepTimeMinutes = cont.prepTimeMinutes,
+                                    cookTimeMinutes = cont.cookTimeMinutes
+                                ).withNutrition(cont.reportedNutrition)
+                                    .withNutrition(cont.estimatedNutrition, estimated = true)
+                                val merged = lastSavedRecipe!!.mergeWith(contRecipe)
+                                withContext(Dispatchers.IO) { database.save(merged) }
+                                lastSavedRecipe = merged
+                                mergedPages++
+                                handledPage = true
+                            }
+                            if (autoMerge && result.noteContinuation != null && lastSavedNote != null) {
+                                val cont = result.noteContinuation
+                                val mergedNote = lastSavedNote!!.mergeWith(
+                                    BookNote(title = lastSavedNote!!.title, content = cont.content, tags = cont.tags)
+                                )
+                                withContext(Dispatchers.IO) { database.saveNote(mergedNote) }
+                                lastSavedNote = mergedNote
+                                mergedPages++
+                                handledPage = true
+                            }
+                            if (result.recipes.isNotEmpty()) {
+                                val newRecipes = mutableListOf<Recipe>()
+                                for (r in result.recipes) {
+                                    val normalizedTitle = r.title.replace(Regex("\\s*\\((?:cont\\.?|continued|part\\s*\\d+)\\)\\s*$", RegexOption.IGNORE_CASE), "").trim()
+                                    if (autoMerge && lastSavedRecipe != null && normalizedTitle.equals(lastSavedRecipe!!.title, ignoreCase = true)) {
+                                        val merged = lastSavedRecipe!!.mergeWith(r)
+                                        withContext(Dispatchers.IO) { database.save(merged) }
+                                        lastSavedRecipe = merged
+                                        mergedPages++
+                                        handledPage = true
+                                    } else {
+                                        newRecipes += r
+                                    }
+                                }
+                                if (newRecipes.isNotEmpty()) {
+                                    val (saved, existing) = withContext(Dispatchers.IO) { database.saveImported(newRecipes) }
+                                    addedRecipes += saved.size
+                                    if (saved.isNotEmpty()) lastSavedRecipe = saved.last()
+                                    if (existing.isNotEmpty()) skipped += existing.size
+                                    handledPage = true
+                                }
+                            }
+                            if (result.notes.isNotEmpty()) {
+                                val savedNotes = withContext(Dispatchers.IO) {
+                                    result.notes.map { n ->
+                                        val id = database.saveNote(n)
+                                        n.copy(id = id)
+                                    }
+                                }
+                                addedNotes += savedNotes.size
+                                if (savedNotes.isNotEmpty()) lastSavedNote = savedNotes.last()
+                                handledPage = true
+                            }
+                            if (!handledPage && result.recipes.isEmpty() && result.notes.isEmpty()) {
+                                skipped++
+                                result.skippedReason?.let { details += "Page ${index + 1}: $it" }
+                            }
+                            recipes = database.all()
+                            bookNotes = database.allNotes()
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (error: Exception) {
+                            errors++
+                            details += "Page ${index + 1}: ${error.message ?: "Failed"}"
                         }
-                        recipes = database.all()
-                        bookNotes = database.allNotes()
-                    } catch (error: CancellationException) {
-                        throw error
-                    } catch (error: Exception) {
-                        errors++
-                        details += "Page ${index + 1}: ${error.message ?: "Failed"}"
                     }
                 }
                 scanSummary = buildString {
                     append("Scanned ${uris.size} page(s).\n")
                     append("• Recipes added: $addedRecipes\n")
+                    if (mergedPages > 0) append("• Continuation pages merged: $mergedPages\n")
                     append("• Note / tips pages added: $addedNotes\n")
                     if (skipped > 0) append("• Skipped / already saved: $skipped\n")
                     if (errors > 0) append("• Errors: $errors\n")
@@ -1079,6 +1187,18 @@ private fun SavorApp(
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { scanSortByFilename = !scanSortByFilename }) {
+                            Checkbox(scanSortByFilename, { scanSortByFilename = it })
+                            Text("Sort photos by filename (page order)", fontSize = 13.sp)
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { scanAutoMergePages = !scanAutoMergePages }) {
+                            Checkbox(scanAutoMergePages, { scanAutoMergePages = it })
+                            Text("Auto-merge recipes spanning neighboring pages", fontSize = 13.sp)
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { scanCombineSelectedAsOne = !scanCombineSelectedAsOne }) {
+                            Checkbox(scanCombineSelectedAsOne, { scanCombineSelectedAsOne = it })
+                            Text("Combine all selected photos into 1 entry (2–5 page recipe)", fontSize = 13.sp)
+                        }
                     }
                 },
                 confirmButton = {
@@ -1526,16 +1646,46 @@ private fun RecipesScreen(
 
     if (adding || editing != null) androidx.compose.ui.window.Dialog(onDismissRequest = { adding = false; editing = null }) {
         Surface(shape = RoundedCornerShape(20.dp), color = Panel, modifier = Modifier.fillMaxWidth().heightIn(max = 650.dp)) {
-            RecipeEditor(editing, books = recipeBooks, defaultBookId = selectedBookId,
+            val currentEditing = editing
+            RecipeEditor(
+                recipe = currentEditing,
+                books = recipeBooks,
+                defaultBookId = selectedBookId,
+                otherRecipes = currentEditing?.let { cur -> recipes.filter { it.id != cur.id } }.orEmpty(),
+                onMergeWith = currentEditing?.let { cur ->
+                    { source, deleteSource ->
+                        onSave(cur.mergeWith(source))
+                        if (deleteSource) onDelete(source)
+                        adding = false
+                        editing = null
+                    }
+                },
                 onSave = { onSave(it); adding = false; editing = null },
-                onDelete = { onDelete(it); adding = false; editing = null }, onDismiss = { adding = false; editing = null })
+                onDelete = { onDelete(it); adding = false; editing = null },
+                onDismiss = { adding = false; editing = null }
+            )
         }
     }
     if (addingNote || editingNote != null) androidx.compose.ui.window.Dialog(onDismissRequest = { addingNote = false; editingNote = null }) {
         Surface(shape = RoundedCornerShape(20.dp), color = Panel, modifier = Modifier.fillMaxWidth().heightIn(max = 650.dp)) {
-            BookNoteEditor(editingNote, books = recipeBooks, defaultBookId = selectedBookId,
+            val currentNote = editingNote
+            BookNoteEditor(
+                note = currentNote,
+                books = recipeBooks,
+                defaultBookId = selectedBookId,
+                otherNotes = currentNote?.let { cur -> bookNotes.filter { it.id != cur.id } }.orEmpty(),
+                onMergeWith = currentNote?.let { cur ->
+                    { source, deleteSource ->
+                        onSaveNote(cur.mergeWith(source))
+                        if (deleteSource) onDeleteNote(source)
+                        addingNote = false
+                        editingNote = null
+                    }
+                },
                 onSave = { onSaveNote(it); addingNote = false; editingNote = null },
-                onDelete = { onDeleteNote(it); addingNote = false; editingNote = null }, onDismiss = { addingNote = false; editingNote = null })
+                onDelete = { onDeleteNote(it); addingNote = false; editingNote = null },
+                onDismiss = { addingNote = false; editingNote = null }
+            )
         }
     }
     if (addingBook || editingBook != null) androidx.compose.ui.window.Dialog(onDismissRequest = { addingBook = false; editingBook = null }) {
@@ -2257,6 +2407,35 @@ private suspend fun encodeImage(context: Context, uri: Uri): Pair<String, String
     scaled.recycle()
     require(bytes.size <= 6 * 1024 * 1024) { "That photo is too large to send. Choose a smaller image." }
     Base64.encodeToString(bytes, Base64.NO_WRAP) to "image/jpeg"
+}
+
+private fun uriDisplayName(context: Context, uri: Uri): String {
+    runCatching {
+        context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) return cursor.getString(idx).orEmpty()
+            }
+        }
+    }
+    return uri.lastPathSegment.orEmpty()
+}
+
+private val naturalTokenRegex = Regex("(\\d+|\\D+)")
+
+private fun naturalNameCompare(a: String, b: String): Int {
+    val tokensA = naturalTokenRegex.findAll(a).map { it.value }.toList()
+    val tokensB = naturalTokenRegex.findAll(b).map { it.value }.toList()
+    val count = minOf(tokensA.size, tokensB.size)
+    for (i in 0 until count) {
+        val ta = tokensA[i]
+        val tb = tokensB[i]
+        val na = ta.toLongOrNull()
+        val nb = tb.toLongOrNull()
+        val cmp = if (na != null && nb != null) na.compareTo(nb) else ta.compareTo(tb, ignoreCase = true)
+        if (cmp != 0) return cmp
+    }
+    return tokensA.size.compareTo(tokensB.size)
 }
 
 private fun mealOrder(type: String) = when (type) { "Breakfast" -> 0; "Lunch" -> 1; "Dinner" -> 2; else -> 3 }

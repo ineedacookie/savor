@@ -41,6 +41,8 @@ fun RecipeEditor(
     recipe: Recipe?,
     books: List<RecipeBook> = emptyList(),
     defaultBookId: Long? = null,
+    otherRecipes: List<Recipe> = emptyList(),
+    onMergeWith: ((source: Recipe, deleteSource: Boolean) -> Unit)? = null,
     onSave: (Recipe) -> Unit,
     onDelete: (Recipe) -> Unit,
     onDismiss: () -> Unit
@@ -71,6 +73,7 @@ fun RecipeEditor(
     var fat by remember(recipe?.id) { mutableStateOf(initialAmount("fat")) }
     var fiber by remember(recipe?.id) { mutableStateOf(initialAmount("fiber")) }
     var confirmDelete by remember(recipe?.id) { mutableStateOf(false) }
+    var showMergePicker by remember(recipe?.id) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(if (recipe == null) "Add recipe" else "Edit recipe", style = MaterialTheme.typography.titleLarge)
         OutlinedTextField(title, { title = it }, label = { Text("Name") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
@@ -108,6 +111,11 @@ fun RecipeEditor(
         OutlinedTextField(tips, { tips = it }, label = { Text("Tips & Tricks") }, modifier = Modifier.fillMaxWidth(), minLines = 2)
         OutlinedTextField(note, { note = it }, label = { Text("Notes") }, modifier = Modifier.fillMaxWidth(), minLines = 2)
         FilterChip(selected = isFavorite, onClick = { isFavorite = !isFavorite }, label = { Text(if (isFavorite) "Favorite ★" else "Mark as favorite") })
+        if (recipe != null && otherRecipes.isNotEmpty() && onMergeWith != null) {
+            TextButton(onClick = { showMergePicker = true }) {
+                Text("Merge another page / recipe into this one")
+            }
+        }
         TextButton(onClick = { showNutrition = !showNutrition }) { Text(if (showNutrition) "Hide nutrition" else "Add / edit nutrition (optional)") }
         if (showNutrition) {
             OutlinedTextField(calories, { calories = it.filter(Char::isDigit) }, label = { Text(label("calories", "Calories (kcal)", calories)) }, modifier = Modifier.fillMaxWidth(), singleLine = true)
@@ -156,6 +164,36 @@ fun RecipeEditor(
         confirmButton = { TextButton(onClick = { confirmDelete = false; onDelete(recipe) }) { Text("Delete") } },
         dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } }
     )
+    if (showMergePicker && recipe != null && onMergeWith != null) {
+        var search by remember { mutableStateOf("") }
+        var deleteSource by remember { mutableStateOf(true) }
+        val candidates = remember(otherRecipes, search) {
+            if (search.isBlank()) otherRecipes else otherRecipes.filter { it.title.contains(search, true) }
+        }
+        AlertDialog(
+            onDismissRequest = { showMergePicker = false },
+            title = { Text("Merge into \"${recipe.title}\"") },
+            text = {
+                Column(Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(search, { search = it }, label = { Text("Search recipes") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                        Checkbox(deleteSource, { deleteSource = it })
+                        Text("Remove merged recipe after combining")
+                    }
+                    candidates.forEach { candidate ->
+                        TextButton(onClick = {
+                            showMergePicker = false
+                            onMergeWith(candidate, deleteSource)
+                        }, modifier = Modifier.fillMaxWidth()) {
+                            val page = candidate.pageNumber?.let { " (p. $it)" }.orEmpty()
+                            Text("${candidate.title}$page — ${candidate.ingredients.size} ing, ${candidate.steps.size} steps")
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showMergePicker = false }) { Text("Cancel") } }
+        )
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -164,6 +202,8 @@ fun BookNoteEditor(
     note: BookNote?,
     books: List<RecipeBook> = emptyList(),
     defaultBookId: Long? = null,
+    otherNotes: List<BookNote> = emptyList(),
+    onMergeWith: ((source: BookNote, deleteSource: Boolean) -> Unit)? = null,
     onSave: (BookNote) -> Unit,
     onDelete: (BookNote) -> Unit,
     onDismiss: () -> Unit
@@ -176,6 +216,7 @@ fun BookNoteEditor(
     var tagsText by remember(note?.id) { mutableStateOf(note?.tags?.joinToString(", ").orEmpty()) }
     var isPinned by remember(note?.id) { mutableStateOf(note?.isPinned ?: false) }
     var confirmDelete by remember(note?.id) { mutableStateOf(false) }
+    var showMergePicker by remember(note?.id) { mutableStateOf(false) }
 
     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(if (note == null) "Add text page / note" else "Edit text page / note", style = MaterialTheme.typography.titleLarge)
@@ -205,6 +246,11 @@ fun BookNoteEditor(
         }
         OutlinedTextField(content, { content = it }, label = { Text("Content (tips, tricks, notes, conversions…)") }, modifier = Modifier.fillMaxWidth(), minLines = 6)
         FilterChip(selected = isPinned, onClick = { isPinned = !isPinned }, label = { Text(if (isPinned) "Pinned to top" else "Pin to top") })
+        if (note != null && otherNotes.isNotEmpty() && onMergeWith != null) {
+            TextButton(onClick = { showMergePicker = true }) {
+                Text("Merge another note page into this one")
+            }
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             TextButton(onClick = onDismiss) { Text("Cancel") }
             Button(onClick = {
@@ -231,6 +277,36 @@ fun BookNoteEditor(
         confirmButton = { TextButton(onClick = { confirmDelete = false; onDelete(note) }) { Text("Delete") } },
         dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } }
     )
+    if (showMergePicker && note != null && onMergeWith != null) {
+        var search by remember { mutableStateOf("") }
+        var deleteSource by remember { mutableStateOf(true) }
+        val candidates = remember(otherNotes, search) {
+            if (search.isBlank()) otherNotes else otherNotes.filter { it.title.contains(search, true) }
+        }
+        AlertDialog(
+            onDismissRequest = { showMergePicker = false },
+            title = { Text("Merge into \"${note.title}\"") },
+            text = {
+                Column(Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(search, { search = it }, label = { Text("Search note pages") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                        Checkbox(deleteSource, { deleteSource = it })
+                        Text("Remove merged note after combining")
+                    }
+                    candidates.forEach { candidate ->
+                        TextButton(onClick = {
+                            showMergePicker = false
+                            onMergeWith(candidate, deleteSource)
+                        }, modifier = Modifier.fillMaxWidth()) {
+                            val page = candidate.pageNumber?.let { " (p. $it)" }.orEmpty()
+                            Text("${candidate.title}$page — ${candidate.section}")
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showMergePicker = false }) { Text("Cancel") } }
+        )
+    }
 }
 
 @Composable
