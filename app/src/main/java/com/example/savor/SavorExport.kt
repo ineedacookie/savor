@@ -7,11 +7,20 @@ internal fun savorExport(
     recipes: List<Recipe>,
     plan: List<Meal>,
     shopping: ShoppingListSnapshot,
-    bookNotes: List<BookNote> = emptyList()
+    bookNotes: List<BookNote> = emptyList(),
+    recipeBooks: List<RecipeBook> = emptyList()
 ): String {
+    val bookData = recipeBooks.map { book ->
+        JSONObject()
+            .put("id", book.id)
+            .put("title", book.title)
+            .put("subtitle", book.subtitle)
+            .put("description", book.description)
+    }
     val recipeData = recipes.map { recipe ->
         JSONObject()
             .put("id", recipe.id)
+            .put("bookId", recipe.bookId ?: JSONObject.NULL)
             .put("title", recipe.title)
             .put("category", recipe.category)
             .put("cuisine", recipe.cuisine)
@@ -37,6 +46,7 @@ internal fun savorExport(
     val noteData = bookNotes.map { note ->
         JSONObject()
             .put("id", note.id)
+            .put("bookId", note.bookId ?: JSONObject.NULL)
             .put("title", note.title)
             .put("section", note.section)
             .put("content", note.content)
@@ -45,7 +55,8 @@ internal fun savorExport(
             .put("isPinned", note.isPinned)
     }
     return JSONObject()
-        .put("version", 2)
+        .put("version", 3)
+        .put("recipeBooks", JSONArray(bookData))
         .put("recipes", JSONArray(recipeData))
         .put("bookNotes", JSONArray(noteData))
         .put("meals", JSONArray(plan.map(Meal::toJson)))

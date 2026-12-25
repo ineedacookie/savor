@@ -37,8 +37,16 @@ internal fun RecipeFixDialog(recipe: Recipe, onDismiss: () -> Unit, onSave: () -
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun RecipeEditor(recipe: Recipe?, onSave: (Recipe) -> Unit, onDelete: (Recipe) -> Unit, onDismiss: () -> Unit) {
+fun RecipeEditor(
+    recipe: Recipe?,
+    books: List<RecipeBook> = emptyList(),
+    defaultBookId: Long? = null,
+    onSave: (Recipe) -> Unit,
+    onDelete: (Recipe) -> Unit,
+    onDismiss: () -> Unit
+) {
     var title by remember(recipe?.id) { mutableStateOf(recipe?.title.orEmpty()) }
+    var bookId by remember(recipe?.id, defaultBookId) { mutableStateOf(recipe?.bookId ?: defaultBookId) }
     var category by remember(recipe?.id) { mutableStateOf(recipe?.category.orEmpty()) }
     var cuisine by remember(recipe?.id) { mutableStateOf(recipe?.cuisine ?: "") }
     var servings by remember(recipe?.id) { mutableStateOf((recipe?.servings ?: 2).toString()) }
@@ -66,6 +74,15 @@ fun RecipeEditor(recipe: Recipe?, onSave: (Recipe) -> Unit, onDelete: (Recipe) -
     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(if (recipe == null) "Add recipe" else "Edit recipe", style = MaterialTheme.typography.titleLarge)
         OutlinedTextField(title, { title = it }, label = { Text("Name") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+        if (books.isNotEmpty()) {
+            Text("Recipe Book", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                FilterChip(selected = bookId == null, onClick = { bookId = null }, label = { Text("None") })
+                books.forEach { book ->
+                    FilterChip(selected = bookId == book.id, onClick = { bookId = book.id }, label = { Text(book.title) })
+                }
+            }
+        }
         OutlinedTextField(category, { category = it }, label = { Text("Chapter / Category") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             defaultBookCategories.forEach { suggestion ->
@@ -124,7 +141,8 @@ fun RecipeEditor(recipe: Recipe?, onSave: (Recipe) -> Unit, onDelete: (Recipe) -
                     tips = tips.trim(),
                     pageNumber = pageNumber.toIntOrNull(),
                     isFavorite = isFavorite,
-                    createdAt = recipe?.createdAt ?: System.currentTimeMillis()
+                    createdAt = recipe?.createdAt ?: System.currentTimeMillis(),
+                    bookId = bookId
                 ).withNutrition(entered - keptEstimates)
                     .withNutrition(entered.filterKeys { it in keptEstimates }, estimated = true))
             }, enabled = title.isNotBlank()) { Text("Save") }
@@ -142,8 +160,16 @@ fun RecipeEditor(recipe: Recipe?, onSave: (Recipe) -> Unit, onDelete: (Recipe) -
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun BookNoteEditor(note: BookNote?, onSave: (BookNote) -> Unit, onDelete: (BookNote) -> Unit, onDismiss: () -> Unit) {
+fun BookNoteEditor(
+    note: BookNote?,
+    books: List<RecipeBook> = emptyList(),
+    defaultBookId: Long? = null,
+    onSave: (BookNote) -> Unit,
+    onDelete: (BookNote) -> Unit,
+    onDismiss: () -> Unit
+) {
     var title by remember(note?.id) { mutableStateOf(note?.title.orEmpty()) }
+    var bookId by remember(note?.id, defaultBookId) { mutableStateOf(note?.bookId ?: defaultBookId) }
     var section by remember(note?.id) { mutableStateOf(note?.section ?: "Tips & Tricks") }
     var content by remember(note?.id) { mutableStateOf(note?.content.orEmpty()) }
     var pageNumber by remember(note?.id) { mutableStateOf(note?.pageNumber?.toString().orEmpty()) }
@@ -154,6 +180,15 @@ fun BookNoteEditor(note: BookNote?, onSave: (BookNote) -> Unit, onDelete: (BookN
     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(if (note == null) "Add text page / note" else "Edit text page / note", style = MaterialTheme.typography.titleLarge)
         OutlinedTextField(title, { title = it }, label = { Text("Page title") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+        if (books.isNotEmpty()) {
+            Text("Recipe Book", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                FilterChip(selected = bookId == null, onClick = { bookId = null }, label = { Text("None") })
+                books.forEach { book ->
+                    FilterChip(selected = bookId == book.id, onClick = { bookId = book.id }, label = { Text(book.title) })
+                }
+            }
+        }
         OutlinedTextField(section, { section = it }, label = { Text("Section") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             (defaultNoteSections + defaultBookCategories).distinct().forEach { suggestion ->
@@ -182,7 +217,8 @@ fun BookNoteEditor(note: BookNote?, onSave: (BookNote) -> Unit, onDelete: (BookN
                     pageNumber = pageNumber.toIntOrNull(),
                     tags = cleanTags,
                     isPinned = isPinned,
-                    updatedAt = System.currentTimeMillis()
+                    updatedAt = System.currentTimeMillis(),
+                    bookId = bookId
                 ))
             }, enabled = title.isNotBlank() && content.isNotBlank()) { Text("Save") }
             if (note != null) TextButton(onClick = { confirmDelete = true }) { Text("Delete") }
@@ -194,5 +230,107 @@ fun BookNoteEditor(note: BookNote?, onSave: (BookNote) -> Unit, onDelete: (BookN
         text = { Text("${note.title} will be removed from your recipe book.") },
         confirmButton = { TextButton(onClick = { confirmDelete = false; onDelete(note) }) { Text("Delete") } },
         dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } }
+    )
+}
+
+@Composable
+fun RecipeBookEditor(
+    book: RecipeBook?,
+    onSave: (RecipeBook) -> Unit,
+    onDelete: (RecipeBook) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var title by remember(book?.id) { mutableStateOf(book?.title.orEmpty()) }
+    var subtitle by remember(book?.id) { mutableStateOf(book?.subtitle.orEmpty()) }
+    var description by remember(book?.id) { mutableStateOf(book?.description.orEmpty()) }
+    var confirmDelete by remember(book?.id) { mutableStateOf(false) }
+
+    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(if (book == null) "New recipe book" else "Edit recipe book", style = MaterialTheme.typography.titleLarge)
+        OutlinedTextField(title, { title = it }, label = { Text("Book title") }, placeholder = { Text("e.g. Grandma's Cookbook") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+        OutlinedTextField(subtitle, { subtitle = it }, label = { Text("Subtitle (optional)") }, placeholder = { Text("e.g. Family Favorites & Baking Tips") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+        OutlinedTextField(description, { description = it }, label = { Text("Description (optional)") }, modifier = Modifier.fillMaxWidth(), minLines = 2)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+            Button(onClick = {
+                onSave(RecipeBook(
+                    id = book?.id ?: 0,
+                    title = title.trim(),
+                    subtitle = subtitle.trim(),
+                    description = description.trim(),
+                    createdAt = book?.createdAt ?: System.currentTimeMillis()
+                ))
+            }, enabled = title.isNotBlank()) { Text("Save") }
+            if (book != null) TextButton(onClick = { confirmDelete = true }) { Text("Delete") }
+        }
+    }
+    if (confirmDelete && book != null) AlertDialog(
+        onDismissRequest = { confirmDelete = false },
+        title = { Text("Delete recipe book?") },
+        text = { Text("\"${book.title}\" will be deleted. Its recipes and note pages will stay in your collection.") },
+        confirmButton = { TextButton(onClick = { confirmDelete = false; onDelete(book) }) { Text("Delete") } },
+        dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } }
+    )
+}
+
+@Composable
+fun AttachToBookDialog(
+    book: RecipeBook,
+    allRecipes: List<Recipe>,
+    allNotes: List<BookNote>,
+    onSave: (selectedRecipeIds: Set<Long>, selectedNoteIds: Set<Long>) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var selectedRecipes by remember(book.id) { mutableStateOf(allRecipes.filter { it.bookId == book.id }.map { it.id }.toSet()) }
+    var selectedNotes by remember(book.id) { mutableStateOf(allNotes.filter { it.bookId == book.id }.map { it.id }.toSet()) }
+    var search by remember { mutableStateOf("") }
+    val filteredRecipes = remember(allRecipes, search) {
+        if (search.isBlank()) allRecipes else allRecipes.filter { it.title.contains(search, true) }
+    }
+    val filteredNotes = remember(allNotes, search) {
+        if (search.isBlank()) allNotes else allNotes.filter { it.title.contains(search, true) }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Attach to \"${book.title}\"") },
+        text = {
+            Column(Modifier.heightIn(max = 440.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedTextField(search, { search = it }, label = { Text("Search recipes & notes") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                if (filteredRecipes.isEmpty() && filteredNotes.isEmpty()) {
+                    Text("No recipes or note pages saved yet.")
+                }
+                if (filteredRecipes.isNotEmpty()) {
+                    Text("Recipes (${selectedRecipes.size} selected)", fontWeight = FontWeight.SemiBold)
+                    filteredRecipes.forEach { recipe ->
+                        val checked = recipe.id in selectedRecipes
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                            Checkbox(checked = checked, onCheckedChange = {
+                                selectedRecipes = if (checked) selectedRecipes - recipe.id else selectedRecipes + recipe.id
+                            })
+                            Text(recipe.title, modifier = Modifier.weight(1f))
+                        }
+                    }
+                }
+                if (filteredNotes.isNotEmpty()) {
+                    Text("Notes & Tips Pages (${selectedNotes.size} selected)", fontWeight = FontWeight.SemiBold)
+                    filteredNotes.forEach { note ->
+                        val checked = note.id in selectedNotes
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                            Checkbox(checked = checked, onCheckedChange = {
+                                selectedNotes = if (checked) selectedNotes - note.id else selectedNotes + note.id
+                            })
+                            Text(note.title, modifier = Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onSave(selectedRecipes, selectedNotes) }) { Text("Save") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
     )
 }

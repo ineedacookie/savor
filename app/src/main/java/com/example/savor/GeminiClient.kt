@@ -291,7 +291,8 @@ $requested"""
     suspend fun scanBookPage(
         imageBase64: String,
         imageMimeType: String = "image/jpeg",
-        defaultCategory: String = ""
+        defaultCategory: String = "",
+        defaultBookId: Long? = null
     ): ScannedBookPageResult = withContext(Dispatchers.IO) {
         val model = settings.geminiModel
         val categoryHint = defaultCategory.trim().takeIf { it.isNotBlank() }
@@ -359,7 +360,8 @@ $requested"""
                 cookTimeMinutes = item.optInt("cookTimeMinutes", 0).coerceAtLeast(0),
                 tips = item.optString("tips").trim(),
                 pageNumber = pageNum,
-                createdAt = System.currentTimeMillis()
+                createdAt = System.currentTimeMillis(),
+                bookId = defaultBookId
             ).withNutrition(reported).withNutrition(estimated, estimated = true)
         }
         val parsedNotes = json.optJSONArray("notes").objects().mapNotNull { item ->
@@ -373,7 +375,8 @@ $requested"""
                 content = content,
                 pageNumber = pageNum,
                 tags = item.optJSONArray("tags").toStrings().distinct(),
-                updatedAt = System.currentTimeMillis()
+                updatedAt = System.currentTimeMillis(),
+                bookId = defaultBookId
             )
         }
         val skipped = json.optString("skippedReason").takeIf { !json.isNull("skippedReason") && it.isNotBlank() }
@@ -473,6 +476,7 @@ $requested"""
         contents.put(JSONObject().put("role", "user").put("parts", currentParts))
         val functions = JSONArray()
             .put(listBookOverviewDeclaration())
+            .put(saveRecipeBookDeclaration())
             .put(searchRecipeDeclaration())
             .put(saveRecipeDeclaration())
             .put(updateRecipeDeclaration())
@@ -572,16 +576,22 @@ $requested"""
                             }
                         }
                         "list_book_overview" -> {
+                            val allBooks = database.allBooks()
                             val allRecipes = database.all()
                             val allNotes = database.allNotes()
                             val chapters = allRecipes.groupBy { it.category.ifBlank { "Uncategorized" } }
                                 .mapValues { it.value.size }
                             JSONObject()
+                                .put("total_books", allBooks.size)
                                 .put("total_recipes", allRecipes.size)
                                 .put("total_notes", allNotes.size)
+                                .put("recipe_books", JSONArray(allBooks.map { b ->
+                                    JSONObject().put("id", b.id).put("title", b.title).put("subtitle", b.subtitle)
+                                }))
                                 .put("chapters", JSONObject(chapters))
                                 .put("recipes", JSONArray(allRecipes.take(100).map { r ->
                                     JSONObject().put("id", r.id).put("title", r.title)
+                                        .put("book_id", r.bookId ?: JSONObject.NULL)
                                         .put("category", r.category).put("cuisine", r.cuisine)
                                         .put("page_number", r.pageNumber ?: JSONObject.NULL)
                                         .put("rating", r.rating).put("is_favorite", r.isFavorite)
@@ -589,6 +599,7 @@ $requested"""
                                 }))
                                 .put("notes", JSONArray(allNotes.take(100).map { n ->
                                     JSONObject().put("id", n.id).put("title", n.title)
+                                        .put("book_id", n.bookId ?: JSONObject.NULL)
                                         .put("section", n.section)
                                         .put("page_number", n.pageNumber ?: JSONObject.NULL)
                                         .put("is_pinned", n.isPinned)
@@ -599,6 +610,7 @@ $requested"""
                             val category = args.optString("category").trim()
                             val tag = args.optString("tag").trim()
                             val favOnly = args.optBoolean("favorites_only", false)
+                            val bookId = if (args.has("book_id") && !args.isNull("book_id")) args.optLong("book_id", -1).takeIf { it > 0 } else null
                             val found = database.all().filter { r ->
                                 val matchQ = query.isBlank() ||
                                     r.title.contains(query, true) ||
@@ -611,10 +623,12 @@ $requested"""
                                 val matchC = category.isBlank() || r.category.equals(category, true)
                                 val matchT = tag.isBlank() || r.tags.any { it.equals(tag, true) }
                                 val matchF = !favOnly || r.isFavorite
-                                matchQ && matchC && matchT && matchF
+                                val matchB = bookId == null || r.bookId == bookId
+                                matchQ && matchC && matchT && matchF && matchB
                             }
                             JSONObject().put("recipes", JSONArray(found.take(25).map { recipe ->
                                 JSONObject().put("id", recipe.id).put("title", recipe.title)
+                                    .put("book_id", recipe.bookId ?: JSONObject.NULL)
                                     .put("category", recipe.category).put("cuisine", recipe.cuisine)
                                     .put("rating", recipe.rating).put("is_favorite", recipe.isFavorite)
                                     .put("servings", recipe.servings)
@@ -629,6 +643,22 @@ $requested"""
                                     .put("estimated_nutrition", JSONArray(recipe.estimatedNutrition.toList()))
                             }))
                         }
+                        "save_recipe_book" -> {
+                            val title = args.optString("title").trim()
+                            if (title.isBlank()) JSONObject().put("error", "Book title is required.")
+                            else {
+                                val book = RecipeBook(
+                                    title = title,
+                                    subtitle = args.optString("subtitle", "").trim(),
+                                    description = args.optString("description", "").trim()
+                                )
+                                val id = database.saveBook(book)
+                                if (id <= 0) JSONObject().put("error", "Couldn't create that recipe book.") else {
+                                    changes.add("Created recipe book: $title.")
+                                    JSONObject().put("saved", true).put("bookId", id)
+                                }
+                            }
+                        }
                         "save_recipe" -> {
                             val title = args.optString("title").trim()
                             val ingredients = args.optJSONArray("ingredients").toStrings()
@@ -638,6 +668,7 @@ $requested"""
                             else {
                                 val reported = args.optJSONObject("reported_nutrition").nutritionValues()
                                 val pageNum = if (args.has("page_number") && !args.isNull("page_number")) args.optInt("page_number", -1).takeIf { it > 0 } else null
+                                val bId = if (args.has("book_id") && !args.isNull("book_id")) args.optLong("book_id", -1).takeIf { it > 0 } else null
                                 val recipe = Recipe(
                                     title = title,
                                     category = args.optString("category", "").trim(),
@@ -651,7 +682,8 @@ $requested"""
                                     ingredients = ingredients,
                                     steps = steps,
                                     tips = args.optString("tips", "").trim(),
-                                    note = args.optString("note", "").trim()
+                                    note = args.optString("note", "").trim(),
+                                    bookId = bId
                                 ).withNutrition(reported)
                                 val complete = completeRecipeNutrition(
                                     listOf(RecipeNutritionRequest(recipe, nutritionFields - reported.keys)), model
@@ -674,6 +706,11 @@ $requested"""
                                     args.isNull("page_number") -> null
                                     else -> args.optInt("page_number", -1).takeIf { it > 0 }
                                 }
+                                val bId = when {
+                                    !args.has("book_id") -> existing.bookId
+                                    args.isNull("book_id") -> null
+                                    else -> args.optLong("book_id", -1).takeIf { it > 0 }
+                                }
                                 val updated = existing.copy(
                                     title = if (args.has("title")) args.optString("title", existing.title).trim() else existing.title,
                                     category = if (args.has("category")) args.optString("category", existing.category).trim() else existing.category,
@@ -688,7 +725,8 @@ $requested"""
                                     ingredients = args.optJSONArray("ingredients")?.toStrings() ?: existing.ingredients,
                                     steps = args.optJSONArray("steps")?.toStrings() ?: existing.steps,
                                     tips = if (args.has("tips")) args.optString("tips", existing.tips).trim() else existing.tips,
-                                    note = if (args.has("note")) args.optString("note", existing.note).trim() else existing.note
+                                    note = if (args.has("note")) args.optString("note", existing.note).trim() else existing.note,
+                                    bookId = bId
                                 )
                                 if (updated.title.isBlank() || updated.ingredients.isEmpty() || updated.steps.isEmpty()) {
                                     JSONObject().put("error", "Recipe title, ingredients, and steps must remain complete.")
@@ -717,6 +755,7 @@ $requested"""
                             val found = filterBookNotes(database.allNotes(), query, section.takeIf { it.isNotBlank() })
                             JSONObject().put("notes", JSONArray(found.take(25).map { n ->
                                 JSONObject().put("id", n.id).put("title", n.title)
+                                    .put("book_id", n.bookId ?: JSONObject.NULL)
                                     .put("section", n.section).put("content", n.content)
                                     .put("page_number", n.pageNumber ?: JSONObject.NULL)
                                     .put("tags", JSONArray(n.tags)).put("is_pinned", n.isPinned)
@@ -728,13 +767,15 @@ $requested"""
                             if (title.isBlank() || content.isBlank()) JSONObject().put("error", "Title and content are required.")
                             else {
                                 val pageNum = if (args.has("page_number") && !args.isNull("page_number")) args.optInt("page_number", -1).takeIf { it > 0 } else null
+                                val bId = if (args.has("book_id") && !args.isNull("book_id")) args.optLong("book_id", -1).takeIf { it > 0 } else null
                                 val note = BookNote(
                                     title = title,
                                     section = args.optString("section", "Tips & Tricks").trim().ifBlank { "Tips & Tricks" },
                                     content = content,
                                     pageNumber = pageNum,
                                     tags = args.optJSONArray("tags").toStrings().distinct(),
-                                    isPinned = args.optBoolean("is_pinned", false)
+                                    isPinned = args.optBoolean("is_pinned", false),
+                                    bookId = bId
                                 )
                                 val id = database.saveNote(note)
                                 if (id <= 0) JSONObject().put("error", "Couldn't save that note page.") else {
@@ -752,13 +793,19 @@ $requested"""
                                     args.isNull("page_number") -> null
                                     else -> args.optInt("page_number", -1).takeIf { it > 0 }
                                 }
+                                val bId = when {
+                                    !args.has("book_id") -> existing.bookId
+                                    args.isNull("book_id") -> null
+                                    else -> args.optLong("book_id", -1).takeIf { it > 0 }
+                                }
                                 val updated = existing.copy(
                                     title = if (args.has("title")) args.optString("title", existing.title).trim() else existing.title,
                                     section = if (args.has("section")) args.optString("section", existing.section).trim().ifBlank { "Tips & Tricks" } else existing.section,
                                     content = if (args.has("content")) args.optString("content", existing.content).trim() else existing.content,
                                     pageNumber = pageNum,
                                     tags = args.optJSONArray("tags")?.toStrings()?.distinct() ?: existing.tags,
-                                    isPinned = if (args.has("is_pinned")) args.optBoolean("is_pinned", existing.isPinned) else existing.isPinned
+                                    isPinned = if (args.has("is_pinned")) args.optBoolean("is_pinned", existing.isPinned) else existing.isPinned,
+                                    bookId = bId
                                 )
                                 if (updated.title.isBlank() || updated.content.isBlank()) {
                                     JSONObject().put("error", "Title and content must remain non-empty.")
@@ -925,9 +972,19 @@ $requested"""
 
     private fun bookRecipeProperties() = recipeProperties().apply {
         listOf("category", "tips", "note").forEach { put(it, JSONObject().put("type", "STRING")) }
-        listOf("prep_time_minutes", "cook_time_minutes", "page_number").forEach { put(it, JSONObject().put("type", "INTEGER")) }
+        listOf("prep_time_minutes", "cook_time_minutes", "page_number", "book_id").forEach { put(it, JSONObject().put("type", "INTEGER")) }
         put("is_favorite", JSONObject().put("type", "BOOLEAN"))
         put("tags", JSONObject().put("type", "ARRAY").put("items", JSONObject().put("type", "STRING")))
+    }
+
+    private fun saveRecipeBookDeclaration() = JSONObject().apply {
+        put("name", "save_recipe_book")
+        put("description", "Create a new Recipe Book container so recipes and note pages can be attached to it.")
+        val props = JSONObject()
+            .put("title", JSONObject().put("type", "STRING"))
+            .put("subtitle", JSONObject().put("type", "STRING"))
+            .put("description", JSONObject().put("type", "STRING"))
+        put("parameters", JSONObject().put("type", "OBJECT").put("properties", props).put("required", JSONArray().put("title")))
     }
 
     private fun updateRecipeDeclaration() = JSONObject().apply {
@@ -968,7 +1025,7 @@ $requested"""
 
     private fun bookNoteProperties() = JSONObject().apply {
         listOf("title", "section", "content").forEach { put(it, JSONObject().put("type", "STRING")) }
-        put("page_number", JSONObject().put("type", "INTEGER"))
+        listOf("page_number", "book_id").forEach { put(it, JSONObject().put("type", "INTEGER")) }
         put("is_pinned", JSONObject().put("type", "BOOLEAN"))
         put("tags", JSONObject().put("type", "ARRAY").put("items", JSONObject().put("type", "STRING")))
     }

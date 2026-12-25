@@ -13,6 +13,14 @@ internal val defaultNoteSections = listOf(
     "Tips & Tricks", "Foreword", "Conversions & Charts", "Kitchen Notes", "Substitutions"
 )
 
+data class RecipeBook(
+    val id: Long = 0,
+    val title: String,
+    val subtitle: String = "",
+    val description: String = "",
+    val createdAt: Long = 0L
+)
+
 data class Recipe(
     val id: Long = 0,
     val title: String,
@@ -36,7 +44,8 @@ data class Recipe(
     val tips: String = "",
     val pageNumber: Int? = null,
     val isFavorite: Boolean = false,
-    val createdAt: Long = 0L
+    val createdAt: Long = 0L,
+    val bookId: Long? = null
 ) {
     val totalTimeMinutes: Int get() = prepTimeMinutes + cookTimeMinutes
 }
@@ -49,7 +58,8 @@ data class BookNote(
     val pageNumber: Int? = null,
     val tags: List<String> = emptyList(),
     val isPinned: Boolean = false,
-    val updatedAt: Long = 0L
+    val updatedAt: Long = 0L,
+    val bookId: Long? = null
 )
 
 data class Meal(

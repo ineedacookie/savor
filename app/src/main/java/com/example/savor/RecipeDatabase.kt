@@ -7,10 +7,14 @@ import android.content.ContentValues
 import android.util.AtomicFile
 import org.json.JSONArray
 
-class RecipeDatabase(context: Context) : SQLiteOpenHelper(context, "savor.db", null, 4) {
+class RecipeDatabase(context: Context) : SQLiteOpenHelper(context, "savor.db", null, 5) {
     private val filesDir = context.filesDir
 
     override fun onCreate(db: SQLiteDatabase) {
+        db.execSQL("""CREATE TABLE recipe_books (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
+            subtitle TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL DEFAULT 0)""")
         db.execSQL("""CREATE TABLE recipes (
             id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, cuisine TEXT NOT NULL,
             servings INTEGER NOT NULL, ingredients TEXT NOT NULL, steps TEXT NOT NULL,
@@ -21,12 +25,14 @@ class RecipeDatabase(context: Context) : SQLiteOpenHelper(context, "savor.db", n
             category TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '[]',
             prep_time INTEGER NOT NULL DEFAULT 0, cook_time INTEGER NOT NULL DEFAULT 0,
             tips TEXT NOT NULL DEFAULT '', page_number INTEGER,
-            is_favorite INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL DEFAULT 0)""")
+            is_favorite INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL DEFAULT 0,
+            book_id INTEGER)""")
         db.execSQL("""CREATE TABLE book_notes (
             id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
             section TEXT NOT NULL DEFAULT 'Tips & Tricks', content TEXT NOT NULL,
             page_number INTEGER, tags TEXT NOT NULL DEFAULT '[]',
-            is_pinned INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0)""")
+            is_pinned INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0,
+            book_id INTEGER)""")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -50,6 +56,14 @@ class RecipeDatabase(context: Context) : SQLiteOpenHelper(context, "savor.db", n
                 section TEXT NOT NULL DEFAULT 'Tips & Tricks', content TEXT NOT NULL,
                 page_number INTEGER, tags TEXT NOT NULL DEFAULT '[]',
                 is_pinned INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0)""")
+        }
+        if (oldVersion < 5) {
+            db.execSQL("""CREATE TABLE IF NOT EXISTS recipe_books (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
+                subtitle TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL DEFAULT 0)""")
+            db.execSQL("ALTER TABLE recipes ADD COLUMN book_id INTEGER")
+            db.execSQL("ALTER TABLE book_notes ADD COLUMN book_id INTEGER")
         }
     }
 
@@ -103,6 +117,7 @@ class RecipeDatabase(context: Context) : SQLiteOpenHelper(context, "savor.db", n
         if (recipe.pageNumber != null) put("page_number", recipe.pageNumber) else putNull("page_number")
         put("is_favorite", if (recipe.isFavorite) 1 else 0)
         put("created_at", recipe.createdAt)
+        if (recipe.bookId != null) put("book_id", recipe.bookId) else putNull("book_id")
     }
 
     @Synchronized fun all(): List<Recipe> = readableDatabase.rawQuery("SELECT * FROM recipes ORDER BY title", null).use { cursor ->
@@ -121,7 +136,8 @@ class RecipeDatabase(context: Context) : SQLiteOpenHelper(context, "savor.db", n
                 tips = cursor.getString(19),
                 pageNumber = if (cursor.isNull(20)) null else cursor.getInt(20),
                 isFavorite = cursor.getInt(21) != 0,
-                createdAt = cursor.getLong(22)
+                createdAt = cursor.getLong(22),
+                bookId = if (cursor.isNull(23)) null else cursor.getLong(23)
             ))
         }
     }
@@ -164,7 +180,8 @@ class RecipeDatabase(context: Context) : SQLiteOpenHelper(context, "savor.db", n
                 pageNumber = if (cursor.isNull(4)) null else cursor.getInt(4),
                 tags = JSONArray(cursor.getString(5)).toStrings(),
                 isPinned = cursor.getInt(6) != 0,
-                updatedAt = cursor.getLong(7)
+                updatedAt = cursor.getLong(7),
+                bookId = if (cursor.isNull(8)) null else cursor.getLong(8)
             ))
         }
     }
@@ -181,6 +198,7 @@ class RecipeDatabase(context: Context) : SQLiteOpenHelper(context, "savor.db", n
             put("tags", JSONArray(toSave.tags).toString())
             put("is_pinned", if (toSave.isPinned) 1 else 0)
             put("updated_at", toSave.updatedAt)
+            if (toSave.bookId != null) put("book_id", toSave.bookId) else putNull("book_id")
         }
         if (toSave.id > 0) {
             db.update("book_notes", cv, "id=?", arrayOf(toSave.id.toString()))
@@ -190,4 +208,66 @@ class RecipeDatabase(context: Context) : SQLiteOpenHelper(context, "savor.db", n
 
     @Synchronized fun deleteNote(id: Long): Boolean =
         writableDatabase.delete("book_notes", "id=?", arrayOf(id.toString())) > 0
+
+    @Synchronized fun allBooks(): List<RecipeBook> = readableDatabase.rawQuery(
+        "SELECT * FROM recipe_books ORDER BY title COLLATE NOCASE ASC",
+        null
+    ).use { cursor ->
+        buildList {
+            while (cursor.moveToNext()) add(RecipeBook(
+                id = cursor.getLong(0),
+                title = cursor.getString(1),
+                subtitle = cursor.getString(2),
+                description = cursor.getString(3),
+                createdAt = cursor.getLong(4)
+            ))
+        }
+    }
+
+    @Synchronized fun getBook(id: Long): RecipeBook? = allBooks().firstOrNull { it.id == id }
+
+    @Synchronized fun saveBook(book: RecipeBook): Long = writableDatabase.let { db ->
+        val toSave = if (book.id <= 0 && book.createdAt <= 0L) book.copy(createdAt = System.currentTimeMillis()) else book
+        val cv = ContentValues().apply {
+            put("title", toSave.title.trim())
+            put("subtitle", toSave.subtitle.trim())
+            put("description", toSave.description.trim())
+            put("created_at", toSave.createdAt)
+        }
+        if (toSave.id > 0) {
+            db.update("recipe_books", cv, "id=?", arrayOf(toSave.id.toString()))
+            toSave.id
+        } else db.insert("recipe_books", null, cv)
+    }
+
+    @Synchronized fun deleteBook(id: Long): Boolean {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val unlink = ContentValues().apply { putNull("book_id") }
+            db.update("recipes", unlink, "book_id=?", arrayOf(id.toString()))
+            db.update("book_notes", unlink, "book_id=?", arrayOf(id.toString()))
+            val deleted = db.delete("recipe_books", "id=?", arrayOf(id.toString())) > 0
+            db.setTransactionSuccessful()
+            return deleted
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    @Synchronized fun setBookMembership(bookId: Long, recipeIds: Set<Long>, noteIds: Set<Long>) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val unlink = ContentValues().apply { putNull("book_id") }
+            db.update("recipes", unlink, "book_id=?", arrayOf(bookId.toString()))
+            db.update("book_notes", unlink, "book_id=?", arrayOf(bookId.toString()))
+            val link = ContentValues().apply { put("book_id", bookId) }
+            recipeIds.forEach { id -> db.update("recipes", link, "id=?", arrayOf(id.toString())) }
+            noteIds.forEach { id -> db.update("book_notes", link, "id=?", arrayOf(id.toString())) }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
 }
