@@ -55,11 +55,10 @@ fun CookingGuide(
     modifier: Modifier,
     meal: Meal,
     hasApiKey: Boolean,
-    canAsk: Boolean,
     index: Int,
     onIndexChange: (Int) -> Unit,
     onAddIngredient: (String) -> Unit,
-    onAsk: (String, List<String>?) -> Unit,
+    onActiveStepDetail: (String, List<String>?) -> Unit = { _, _ -> },
     loadGuide: suspend (Meal) -> List<CookingStep>,
     onStepDone: (Int) -> Unit,
     onFinish: () -> Unit
@@ -84,6 +83,10 @@ fun CookingGuide(
         }
     }
     val step = guide?.getOrNull(index)
+    val currentInstruction = step?.instruction ?: meal.steps[index]
+    LaunchedEffect(index, currentInstruction, step?.ingredients) {
+        onActiveStepDetail(currentInstruction, step?.ingredients)
+    }
     val scroll = rememberScrollState()
     LaunchedEffect(index) { scroll.scrollTo(0) }
 
@@ -92,7 +95,7 @@ fun CookingGuide(
             Text(meal.title, style = MaterialTheme.typography.titleLarge)
             Text("Step ${index + 1} of ${meal.steps.size} · ${meal.servingCount} servings",
                 style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-            Text(step?.instruction ?: meal.steps[index], style = MaterialTheme.typography.headlineSmall)
+            Text(currentInstruction, style = MaterialTheme.typography.headlineSmall)
             step?.ingredients?.takeIf { it.isNotEmpty() }?.let { amounts ->
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("For this step", style = MaterialTheme.typography.labelLarge)
@@ -107,9 +110,6 @@ fun CookingGuide(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = { showIngredients = true }) { Text("All ingredients") }
                 CookingTimer(meal.title)
-                IconButton(enabled = canAsk, onClick = { onAsk(step?.instruction ?: meal.steps[index], step?.ingredients) }) {
-                    Icon(Icons.Default.AutoAwesome, contentDescription = "Ask Gemini about this step")
-                }
             }
         }
         Row(Modifier.fillMaxWidth().padding(top = 10.dp), horizontalArrangement = Arrangement.SpaceBetween) {

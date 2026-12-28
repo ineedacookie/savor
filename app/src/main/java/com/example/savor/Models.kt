@@ -170,7 +170,8 @@ data class Meal(
 data class ChatMessage(
     val role: String,
     val text: String,
-    val photoAttached: Boolean = false
+    val photoAttached: Boolean = false,
+    val attachments: List<String> = emptyList()
 )
 
 fun Recipe.asMeal(id: String, date: String = "", type: String = "", servingCount: Int = servings) = Meal(

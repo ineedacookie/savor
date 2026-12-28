@@ -41,11 +41,15 @@ internal fun NutritionScreen(
     modifier: Modifier,
     log: FoodLog,
     date: LocalDate,
+    familyMembers: List<FamilyMember> = emptyList(),
     onDateChange: (LocalDate) -> Unit
 ) {
     val entries by log.entries.collectAsState()
     val byDay = remember(entries) { entries.groupBy(FoodEntry::date) }
     val daily = byDay[date].orEmpty()
+    val activeTargets = remember(familyMembers, date.year) {
+        familyMembers.mapNotNull { member -> member.nutritionTargets(date.year)?.let { member.name to it } }
+    }
     var editing by remember { mutableStateOf<FoodEntry?>(null) }
     var adding by remember { mutableStateOf(false) }
     LazyColumn(
@@ -68,13 +72,28 @@ internal fun NutritionScreen(
         }
         item {
             Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
-                Row(Modifier.fillMaxWidth().padding(10.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                    nutrients.forEach { nutrient ->
-                        Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
-                            val amount = foodAmount(daily.nutrientTotal(nutrient.field), daily.any { nutrient.field in it.estimated })
-                            Text(nutrient.label, style = MaterialTheme.typography.labelSmall, color = nutrient.color)
-                            Text(amount, style = MaterialTheme.typography.titleMedium)
-                            Text(nutrient.unit, style = MaterialTheme.typography.labelSmall)
+                Column(Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        nutrients.forEach { nutrient ->
+                            Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                                val amount = foodAmount(daily.nutrientTotal(nutrient.field), daily.any { nutrient.field in it.estimated })
+                                Text(nutrient.label, style = MaterialTheme.typography.labelSmall, color = nutrient.color)
+                                Text(amount, style = MaterialTheme.typography.titleMedium)
+                                Text(nutrient.unit, style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                    if (activeTargets.isNotEmpty()) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        val loggedCalories = daily.nutrientTotal("calories")
+                        activeTargets.forEach { (memberName, target) ->
+                            val remaining = (target.calories - loggedCalories).toInt()
+                            val remText = if (remaining >= 0) "$remaining kcal left" else "${-remaining} kcal over"
+                            Text(
+                                text = "$memberName target: ${target.compactLabel()} ($remText)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
                 }

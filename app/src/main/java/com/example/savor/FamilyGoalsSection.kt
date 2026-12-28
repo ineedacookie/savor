@@ -135,6 +135,7 @@ private fun FamilyMemberEditor(member: FamilyMember?, year: Int, onDismiss: () -
                                 FilterChip(selected = activity == value, onClick = { activity = value }, label = { Text(value.label) })
                             }
                         }
+                        Text(activity.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text("Weight goal")
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             WeightGoal.entries.forEach { value ->
@@ -142,6 +143,9 @@ private fun FamilyMemberEditor(member: FamilyMember?, year: Int, onDismiss: () -
                                     enabled = value != WeightGoal.Lose || canSetLoss, onClick = { goal = value },
                                     label = { Text(value.label) })
                             }
+                        }
+                        if (draft != null && !canSetLoss) {
+                            Text("Weight-loss deficit is disabled below BMI 19 for safety.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         profile?.nutritionTargets(year)?.let { Text(it.label(), style = MaterialTheme.typography.bodySmall) }
                         Text("Use general meal planning during pregnancy or breastfeeding.", style = MaterialTheme.typography.bodySmall)

@@ -4,8 +4,11 @@ import org.json.JSONObject
 import kotlin.math.roundToInt
 
 internal enum class NutritionSex(val label: String) { Female("Female"), Male("Male") }
-internal enum class ActivityLevel(val label: String) {
-    Inactive("Inactive"), LowActive("Low active"), Active("Active"), VeryActive("Very active")
+internal enum class ActivityLevel(val label: String, val multiplier: Double, val detail: String) {
+    Inactive("Inactive", 1.2, "Desk / mostly sitting, little intentional exercise"),
+    LowActive("Low active", 1.375, "Light exercise or walking 1–3 days/week"),
+    Active("Active", 1.55, "Moderate exercise 3–5 days/week"),
+    VeryActive("Very active", 1.725, "Hard exercise 6–7 days/week or physical job")
 }
 internal enum class WeightGoal(val label: String) { Lose("Lose weight"), Maintain("Maintain"), Gain("Gain weight") }
 
@@ -22,39 +25,52 @@ internal data class FamilyMember(
 ) {
     fun isAdult(year: Int) = year - birthYear >= 20 // With only a birth year, part of the 19th year may still be age 18.
 
-    fun canSetLossGoal(year: Int) = isAdult(year) && weightKg / (heightCm / 100 * (heightCm / 100)) >= 25
+    fun bmi(): Double {
+        val heightM = heightCm / 100.0
+        return if (heightM > 0.0) weightKg / (heightM * heightM) else 0.0
+    }
+
+    // Prevent weight-loss deficits only when already near the WHO underweight boundary (BMI < 19.0).
+    fun canSetLossGoal(year: Int) = isAdult(year) && bmi() >= 19.0
+
+    /**
+     * Mifflin-St Jeor resting metabolic rate × standard activity multiplier (TDEE).
+     * Endorsed by the Academy of Nutrition and Dietetics for accurate adult energy estimates,
+     * avoiding the high-BMI overestimation of total-mass doubly-labeled-water EER equations.
+     */
+    fun maintenanceCalories(year: Int): Double? {
+        if (!isAdult(year)) return null
+        val age = year - birthYear
+        val sexOffset = if (sex == NutritionSex.Male) 5.0 else -161.0
+        val bmr = 10.0 * weightKg + 6.25 * heightCm - 5.0 * age + sexOffset
+        val tdee = bmr * activity.multiplier
+        return tdee.takeIf { it.isFinite() && it >= 1000.0 }
+    }
 
     fun nutritionTargets(year: Int): NutritionTargets? {
         if (!useTargets || !isAdult(year)) return null
-        val age = year - birthYear
-        // National Academies Dietary Reference Intakes for Energy (2023), Table 5-16.
-        val baseline = when (sex) {
-            NutritionSex.Female -> when (activity) {
-                ActivityLevel.Inactive -> 584.90 + 5.72 * heightCm + 11.71 * weightKg
-                ActivityLevel.LowActive -> 575.77 + 6.60 * heightCm + 12.14 * weightKg
-                ActivityLevel.Active -> 710.25 + 6.54 * heightCm + 12.34 * weightKg
-                ActivityLevel.VeryActive -> 511.83 + 9.07 * heightCm + 12.56 * weightKg
-            } - 7.01 * age
-            NutritionSex.Male -> when (activity) {
-                ActivityLevel.Inactive -> 753.07 + 6.50 * heightCm + 14.10 * weightKg
-                ActivityLevel.LowActive -> 581.47 + 8.30 * heightCm + 14.94 * weightKg
-                ActivityLevel.Active -> 1004.82 + 6.52 * heightCm + 15.91 * weightKg
-                ActivityLevel.VeryActive -> -517.88 + 15.61 * heightCm + 19.11 * weightKg
-            } - 10.83 * age
-        }
-        val adjustment = (baseline * 0.05).coerceIn(0.0, 250.0)
+        val tdee = maintenanceCalories(year) ?: return null
+        val minSafeCalories = if (sex == NutritionSex.Female) 1200.0 else 1500.0
         val energy = when (goal) {
-            WeightGoal.Lose -> if (canSetLossGoal(year)) baseline - adjustment.coerceAtMost((baseline - 1500).coerceAtLeast(0.0)) else baseline
-            WeightGoal.Maintain -> baseline
-            WeightGoal.Gain -> baseline + adjustment
+            WeightGoal.Lose -> if (canSetLossGoal(year)) {
+                if (tdee <= minSafeCalories) tdee
+                else (tdee - WEIGHT_LOSS_DEFICIT_KCAL).coerceAtLeast(minSafeCalories)
+            } else tdee
+            WeightGoal.Maintain -> tdee
+            WeightGoal.Gain -> tdee + WEIGHT_GAIN_SURPLUS_KCAL
         }
-        if (!energy.isFinite() || energy < 1000) return null
+        if (!energy.isFinite() || energy < 1000.0) return null
+        // Slightly higher protein share during weight loss (25%) helps preserve lean mass and satiety.
+        val proteinShare = if (goal == WeightGoal.Lose && canSetLossGoal(year)) 0.25 else 0.20
+        val carbShare = if (goal == WeightGoal.Lose && canSetLossGoal(year)) 0.45 else 0.50
+        val fatShare = 0.30
         return NutritionTargets(
             calories = energy.roundToInt(),
-            protein = (energy * 0.20 / 4).roundToInt(),
-            carbs = (energy * 0.50 / 4).roundToInt(),
-            fat = (energy * 0.30 / 9).roundToInt(),
-            fiber = (energy * 0.014).roundToInt()
+            maintenanceCalories = tdee.roundToInt(),
+            protein = (energy * proteinShare / 4.0).roundToInt(),
+            carbs = (energy * carbShare / 4.0).roundToInt(),
+            fat = (energy * fatShare / 9.0).roundToInt(),
+            fiber = (energy * 0.014).roundToInt().coerceAtLeast(22)
         )
     }
 
@@ -63,6 +79,9 @@ internal data class FamilyMember(
         .put("activity", activity.name).put("goal", goal.name).put("useTargets", useTargets)
 
     companion object {
+        const val WEIGHT_LOSS_DEFICIT_KCAL = 500.0
+        const val WEIGHT_GAIN_SURPLUS_KCAL = 300.0
+
         fun fromJson(json: JSONObject): FamilyMember = FamilyMember(
             json.getString("id"), json.getString("name"), json.getInt("birthYear"),
             json.getDouble("heightCm"), json.getDouble("weightKg"),
@@ -72,8 +91,26 @@ internal data class FamilyMember(
     }
 }
 
-internal data class NutritionTargets(val calories: Int, val protein: Int, val carbs: Int, val fat: Int, val fiber: Int) {
-    fun label() = "≈$calories kcal · ≈$protein g protein · ≈$carbs g carbs · ≈$fat g fat · ≈$fiber g fiber"
+internal data class NutritionTargets(
+    val calories: Int,
+    val protein: Int,
+    val carbs: Int,
+    val fat: Int,
+    val fiber: Int,
+    val maintenanceCalories: Int = calories
+) {
+    fun label(): String {
+        val delta = calories - maintenanceCalories
+        val goalNote = when {
+            delta < 0 -> " (${delta} kcal/day from ≈$maintenanceCalories maintenance)"
+            delta > 0 -> " (+$delta kcal/day from ≈$maintenanceCalories maintenance)"
+            else -> ""
+        }
+        return "≈$calories kcal$goalNote · ≈$protein g protein · ≈$carbs g carbs · ≈$fat g fat · ≈$fiber g fiber"
+    }
+
+    fun compactLabel(): String =
+        "≈$calories kcal · ≈$protein g P · ≈$carbs g C · ≈$fat g F · ≈$fiber g fiber"
 }
 
 internal fun List<FamilyMember>.planningTargets(year: Int): String {
@@ -84,9 +121,10 @@ internal fun List<FamilyMember>.planningTargets(year: Int): String {
         appendLine("Plan one shared menu for $size family members.")
         if (youngerMembers > 0) appendLine("Include age-appropriate choices for $youngerMembers younger household members and apply no weight-change targets to them.")
         if (targets.isNotEmpty()) {
-            appendLine("Adult daily planning targets (approximate, anonymous):")
-            targets.forEachIndexed { index, target -> appendLine("Adult ${index + 1}: ${target.label()}") }
-            append("Choose meals whose weekly-average daily totals for a standard serving are near the average of these targets. " +
+            val avgCalories = targets.map { it.calories }.average().roundToInt()
+            appendLine("Adult daily planning targets (approximate, anonymous; average target ≈$avgCalories kcal/day):")
+            targets.forEachIndexed { index, target -> appendLine("Adult ${index + 1}: ${target.compactLabel()}") }
+            append("Choose meals whose daily totals for a standard serving average near ≈$avgCalories kcal/day (unless the user's meal preferences specify a stricter calorie cap, in which case obey the stricter cap). " +
                 "Keep protein, carbs, fat, and fiber balanced across the week. Use the same dishes with adjustable portions for different needs. " +
                 "Report nutrition per standard serving.")
         }

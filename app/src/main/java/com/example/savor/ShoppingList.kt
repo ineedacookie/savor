@@ -70,6 +70,67 @@ data class ShoppingListSnapshot(
         )
     }
 
+    internal fun structuredItems(): List<ShoppingRowSnapshot> = rows().mapNotNull { row ->
+        val id = row.id ?: return@mapNotNull null
+        ShoppingRowSnapshot(id, row.category, row.text, row.checked, row.manual, row.links)
+    }
+
+    internal fun bulkModify(
+        addItems: List<Pair<String, String>> = emptyList(),
+        editItems: List<Triple<String, String?, String?>> = emptyList(),
+        checkIds: Set<String> = emptySet(),
+        uncheckIds: Set<String> = emptySet(),
+        removeIds: Set<String> = emptySet(),
+        clearChecked: Boolean = false,
+        clearAll: Boolean = false
+    ): ShoppingListSnapshot {
+        if (clearAll) return ShoppingListSnapshot()
+        val rows = rows().toMutableList()
+        if (removeIds.isNotEmpty()) {
+            rows.removeAll { row -> row.id != null && row.id in removeIds }
+        }
+        if (clearChecked) {
+            rows.removeAll { it.checked }
+        }
+        for (i in rows.indices) {
+            val row = rows[i]
+            val id = row.id ?: continue
+            var nextChecked = row.checked
+            if (id in checkIds) nextChecked = true
+            if (id in uncheckIds) nextChecked = false
+            if (nextChecked != row.checked) rows[i] = row.copy(checked = nextChecked)
+        }
+        for ((id, newText, newCat) in editItems) {
+            val idx = rows.indexOfFirst { it.id == id }
+            if (idx < 0) continue
+            val cleanedText = newText?.cleanShoppingItem()
+            if (cleanedText != null && cleanedText.isBlank()) {
+                rows.removeAt(idx)
+                continue
+            }
+            val current = rows[idx]
+            val cat = newCat?.let(::normalizeShoppingCategory) ?: current.category
+            val textVal = cleanedText ?: current.text
+            rows[idx] = current.copy(
+                category = cat,
+                text = textVal,
+                links = current.links.takeIf { textVal.shoppingMatchKey() == current.text.shoppingMatchKey() }.orEmpty()
+            )
+        }
+        for ((rawCat, rawText) in addItems) {
+            val cleaned = rawText.cleanShoppingItem()
+            if (cleaned.isBlank()) continue
+            val cat = normalizeShoppingCategory(rawCat)
+            val existingIdx = rows.indexOfFirst { it.text.shoppingMatchKey() == cleaned.shoppingMatchKey() }
+            if (existingIdx >= 0) {
+                rows[existingIdx] = rows[existingIdx].copy(category = cat, checked = false, manual = true)
+            } else {
+                rows.add(ShoppingRow(cat, cleaned, checked = false, manual = true))
+            }
+        }
+        return withRows(rows)
+    }
+
     private fun rows() = shoppingGroups(text).flatMap { group ->
         group.items.map { item ->
             ShoppingRow(group.name, item.text, item.id in checkedItemIds, item.id in manualItemIds,
@@ -103,6 +164,28 @@ data class ShoppingListSnapshot(
             )
         }
     }
+}
+
+internal data class ShoppingRowSnapshot(
+    val id: String,
+    val category: String,
+    val text: String,
+    val checked: Boolean,
+    val manual: Boolean,
+    val links: Set<String>
+)
+
+internal fun normalizeShoppingCategory(raw: String?): String {
+    val clean = raw?.trim().orEmpty()
+    return shoppingCategories.firstOrNull { it.equals(clean, ignoreCase = true) }
+        ?: when (clean.lowercase()) {
+            "fruits", "vegetables", "fruit & vegetables", "fruits & vegetables", "veggies", "herbs" -> "Produce"
+            "dry goods", "canned", "spices", "grains", "beans", "oils" -> "Pantry"
+            "refrigerated", "cheese", "eggs", "milk" -> "Dairy"
+            "meat & seafood", "meat and seafood", "poultry", "protein" -> "Meat"
+            "bread" -> "Bakery"
+            else -> "Other"
+        }
 }
 
 private data class ShoppingRow(

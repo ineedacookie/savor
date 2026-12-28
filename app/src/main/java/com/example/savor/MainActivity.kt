@@ -31,7 +31,9 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -127,7 +129,6 @@ private fun SavorApp(
     var nutritionDate by remember { mutableStateOf(LocalDate.now()) }
     var screen by remember { mutableStateOf("Plan") }
     var settingsReturnScreen by remember { mutableStateOf("Plan") }
-    var chatReturnScreen by remember { mutableStateOf("Recipes") }
     var visibleWeekStart by remember { mutableStateOf(LocalDate.now().with(java.time.DayOfWeek.MONDAY)) }
     var recipeBooks by remember { mutableStateOf(database.allBooks()) }
     var selectedBookId by remember { mutableStateOf<Long?>(null) }
@@ -147,6 +148,9 @@ private fun SavorApp(
         mutableStateOf(if (shopping.dates.isEmpty()) defaultDates else plannedDates.intersect(shopping.dates))
     }
     var selectedMeal by remember { mutableStateOf<Meal?>(null) }
+    var lastCookingScreen by remember { mutableStateOf("Cook") }
+    var activeStepInstruction by remember { mutableStateOf<String?>(null) }
+    var activeStepAmounts by remember { mutableStateOf<List<String>?>(null) }
     var recipeToPlan by remember { mutableStateOf<Pair<Recipe, Int>?>(null) }
     var recipeFixPreview by remember { mutableStateOf<Pair<Recipe, Recipe>?>(null) }
     var familyMembers by remember { mutableStateOf(settings.familyMembers) }
@@ -168,18 +172,16 @@ private fun SavorApp(
     var status by remember { mutableStateOf("") }
     var expandedMealIds by remember { mutableStateOf(setOf<String>()) }
     var focusedDate by remember { mutableStateOf(LocalDate.now().toString()) }
-    var chatDraft by remember { mutableStateOf("") }
-    var inspectedRecipeDraft by remember { mutableStateOf<String?>(null) }
-    var cookingChat by remember { mutableStateOf<CookingChatContext?>(null) }
-    var chatFoodDate by remember { mutableStateOf<LocalDate?>(null) }
     val chatHistory = remember { ChatHistory(context) }
-    var savedChatMessages by remember { mutableStateOf(chatHistory.load()) }
-    var chatMessages by remember { mutableStateOf(emptyList<ChatMessage>()) }
+    var chatMessages by remember { mutableStateOf(chatHistory.load()) }
+    var chatDraft by remember { mutableStateOf("") }
+    var agentAttachments by remember { mutableStateOf<List<AgentAttachment>>(emptyList()) }
+    var agentBusy by remember { mutableStateOf(false) }
+    var agentActivity by remember { mutableStateOf("") }
+    var agentStatus by remember { mutableStateOf("") }
+    var pendingAgentDeletion by remember { mutableStateOf<PendingAgentDeletion?>(null) }
     var useChatContext by remember { mutableStateOf(settings.useRecentChatContext) }
     var showChatMenu by remember { mutableStateOf(false) }
-    var recipeToDelete by remember { mutableStateOf<Recipe?>(null) }
-    var noteToDelete by remember { mutableStateOf<BookNote?>(null) }
-    var attachedPhotos by remember { mutableStateOf<List<Uri>>(emptyList()) }
     var showScanSetup by remember { mutableStateOf(false) }
     var scanDefaultCategory by remember { mutableStateOf("") }
     var scanAutoMergePages by remember { mutableStateOf(true) }
@@ -192,7 +194,7 @@ private fun SavorApp(
     var showBookExportDialog by remember { mutableStateOf(false) }
     var pendingBookDocx by remember { mutableStateOf<ByteArray?>(null) }
     val cookingView = LocalView.current
-    val isCooking = screen == "Cook" || screen == "Guide" || (screen == "Chat" && chatReturnScreen in listOf("Cook", "Guide"))
+    val isCooking = screen == "Cook" || screen == "Guide"
     DisposableEffect(cookingView, isCooking) {
         val previous = cookingView.keepScreenOn
         if (isCooking) cookingView.keepScreenOn = true
@@ -200,11 +202,10 @@ private fun SavorApp(
     }
     fun returnScreen() = when (screen) {
         "Settings" -> settingsReturnScreen
-        "Chat" -> chatReturnScreen
         "Guide" -> guideReturnScreen
         else -> cookReturnScreen
     }
-    BackHandler(screen in listOf("Settings", "Chat", "Guide", "Cook")) { screen = returnScreen() }
+    BackHandler(screen in listOf("Settings", "Guide", "Cook")) { screen = returnScreen() }
     val recipeCamera = remember(context) { RecipeCamera(context) }
     var photoRecipeId by rememberSaveable { mutableStateOf<Long?>(null) }
     var cameraFileName by rememberSaveable { mutableStateOf<String?>(null) }
@@ -274,7 +275,14 @@ private fun SavorApp(
         }
     }
     val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
-        if (uris.isNotEmpty()) attachedPhotos = (attachedPhotos + uris).distinct()
+        if (uris.isNotEmpty()) {
+            val existingKeys = agentAttachments.map { it.key }.toSet()
+            val added = uris.mapIndexedNotNull { idx, uri ->
+                val name = uriDisplayName(context, uri).ifBlank { "Photo ${idx + 1}" }
+                AgentAttachment.Photo(uri, name).takeIf { it.key !in existingKeys }
+            }
+            agentAttachments = agentAttachments + added
+        }
     }
     val batchScanPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { rawUris ->
         if (rawUris.isEmpty()) return@rememberLauncherForActivityResult
@@ -595,69 +603,79 @@ private fun SavorApp(
     fun resetChat() {
         chatMessages = emptyList()
         chatDraft = ""
-        inspectedRecipeDraft = null
-        attachedPhotos = emptyList()
-        recipeToDelete = null
-        noteToDelete = null
-        status = ""
+        agentAttachments = emptyList()
+        pendingAgentDeletion = null
+        agentStatus = ""
+        agentActivity = ""
+        chatHistory.save(emptyList())
     }
-    fun openChat(from: String, cooking: CookingChatContext? = null) {
-        if (busy) return
-        resetChat()
-        cookingChat = cooking
-        chatReturnScreen = from
-        chatFoodDate = nutritionDate.takeIf { from == "Nutrition" }
-        screen = "Chat"
+    fun addChatMessages(vararg messages: ChatMessage) {
+        chatMessages = (chatMessages + messages).takeLast(ChatHistory.MAX_MESSAGES)
+        chatHistory.save(chatMessages)
     }
-    val foodDictation = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        if (result.resultCode == Activity.RESULT_OK && !busy) {
+    val agentDictation = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == Activity.RESULT_OK && !agentBusy) {
             val transcript = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
                 ?.firstOrNull(String::isNotBlank)?.trim()?.take(4000)
             if (transcript != null) {
-                openChat("Nutrition")
-                chatDraft = transcript
+                chatDraft = if (chatDraft.isBlank()) transcript else "$chatDraft $transcript"
             } else {
                 Toast.makeText(context, "No speech was recognized. Try again.", Toast.LENGTH_SHORT).show()
             }
         }
     }
-    fun addChatMessages(vararg messages: ChatMessage) {
-        chatMessages = (chatMessages + messages).takeLast(ChatHistory.MAX_MESSAGES)
-        if (chatReturnScreen == "Recipes" || chatReturnScreen == "Nutrition") {
-            savedChatMessages = chatMessages
-            chatHistory.save(chatMessages)
+    fun launchAgentVoiceInput() {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            .putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to Savor Agent")
+            .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+        try {
+            agentDictation.launch(intent)
+        } catch (_: ActivityNotFoundException) {
+            agentStatus = "Voice input is unavailable on this device."
         }
     }
-    fun applyCookingRevision(cooking: CookingChatContext, revised: Meal): String {
-        val original = cooking.meal
-        if (selectedMeal != original || (cooking.stepIndex != null && guideStepIndex != cooking.stepIndex)) {
-            return "Cooking progress changed. Open Gemini from your current step to revise the recipe."
+    fun activeCookingContext(): CookingChatContext? {
+        val meal = selectedMeal ?: return null
+        return if (lastCookingScreen == "Guide" && guideStepIndex in meal.steps.indices) {
+            CookingChatContext(meal, guideStepIndex, activeStepInstruction ?: meal.steps[guideStepIndex], activeStepAmounts)
+        } else {
+            CookingChatContext(meal)
         }
+    }
+    fun applyActiveCookingRevision(revised: Meal): String {
+        val original = selectedMeal ?: return "No recipe is currently open in Cook."
         val target = if (original.date.isNotBlank()) {
-            if (plan.none { it == original }) return "This planned meal changed. Reopen it to revise the recipe."
+            if (plan.none { it.id == original.id }) return "This planned meal changed. Reopen it to revise."
             savePlan(plan.map { if (it.id == revised.id) revised else it })
             "your planned meal"
         } else {
             val saved = original.recipeId?.let(database::get)
-            if (saved == null || saved.title != original.title || saved.ingredients != original.ingredients || saved.steps != original.steps ||
-                saved.servings != original.servings) {
-                return "This saved recipe changed. Reopen it to revise the recipe."
+            if (saved == null || saved.title != original.title || saved.ingredients != original.ingredients ||
+                saved.steps != original.steps || saved.servings != original.servings
+            ) {
+                return "This saved recipe changed. Reopen it to revise."
             }
             if (database.all().any { it.id != saved.id && it.title.equals(revised.title, ignoreCase = true) }) {
                 return "A different saved recipe already uses that title. Ask for a different title."
             }
-            database.save(saved.copy(title = revised.title, ingredients = revised.ingredients, steps = revised.steps,
-                calories = revised.calories, protein = revised.protein, carbs = revised.carbs,
-                fat = revised.fat, fiber = revised.fiber, estimatedNutrition = revised.estimatedNutrition,
-                reportedZeroNutrition = revised.reportedZeroNutrition))
+            database.save(
+                saved.copy(
+                    title = revised.title, ingredients = revised.ingredients, steps = revised.steps,
+                    calories = revised.calories, protein = revised.protein, carbs = revised.carbs,
+                    fat = revised.fat, fiber = revised.fiber, estimatedNutrition = revised.estimatedNutrition,
+                    reportedZeroNutrition = revised.reportedZeroNutrition
+                )
+            )
+            recipes = database.all()
             "your saved recipe"
         }
         selectedMeal = revised
-        val nextIndex = revised.checkedSteps.size
+        val nextIndex = revised.checkedSteps.size.coerceIn(0, revised.steps.lastIndex.coerceAtLeast(0))
         guideStepIndex = nextIndex
-        cookingChat = if (cooking.stepIndex == null) CookingChatContext(revised)
-            else CookingChatContext(revised, nextIndex, revised.steps[nextIndex])
-        return "Updated $target.\n\n${revised.summary}\n\nNext step: ${revised.steps[nextIndex]}"
+        activeStepInstruction = revised.steps.getOrNull(nextIndex)
+        activeStepAmounts = null
+        return "Updated $target.\n\n${revised.summary}\n\nNext step: ${revised.steps.getOrElse(nextIndex) { "" }}"
     }
     fun updateCookingMeal(changed: Meal) {
         val original = selectedMeal ?: return
@@ -671,7 +689,133 @@ private fun SavorApp(
             }
         }
         selectedMeal = changed
-        cookingChat = cookingChat?.takeIf { it.meal == original }?.copy(meal = changed)
+    }
+    val appDatabase = database
+    val appSettings = settings
+    val appFoodLog = foodLog
+    val agentBridge = object : AgentAppBridge {
+        override val database: RecipeDatabase get() = appDatabase
+        override val settings: LocalSettings get() = appSettings
+        override val foodLog: FoodLog get() = appFoodLog
+        override fun currentPlan(): List<Meal> = plan
+        override fun currentShopping(): ShoppingListSnapshot = shopping
+        override fun currentSelectedDates(): Set<String> = selectedDates
+        override fun currentVisibleWeekStart(): LocalDate = visibleWeekStart
+        override fun currentNutritionDate(): LocalDate = nutritionDate
+        override fun currentFamilyMembers(): List<FamilyMember> = familyMembers
+        override fun currentCookingContext(): CookingChatContext? = activeCookingContext()
+
+        override suspend fun onLibraryChanged(): Unit = withContext(Dispatchers.Main) {
+            recipes = withContext(Dispatchers.IO) { appDatabase.all() }
+            bookNotes = withContext(Dispatchers.IO) { appDatabase.allNotes() }
+            recipeBooks = withContext(Dispatchers.IO) { appDatabase.allBooks() }
+            if (selectedBookId != null && recipeBooks.none { it.id == selectedBookId }) {
+                selectedBookId = null
+            }
+        }
+
+        override suspend fun updatePlan(next: List<Meal>, focusDate: String?, selectDates: Set<String>?): Unit = withContext(Dispatchers.Main) {
+            savePlan(next)
+            focusDate?.let {
+                focusedDate = it
+                runCatching { LocalDate.parse(it) }.getOrNull()?.let { d ->
+                    visibleWeekStart = d.with(java.time.DayOfWeek.MONDAY)
+                }
+            }
+            if (selectDates != null) selectedDates = selectDates
+        }
+
+        override suspend fun updateShopping(next: ShoppingListSnapshot, selectedDates: Set<String>?): Unit = withContext(Dispatchers.Main) {
+            saveShopping(next)
+            selectedDates?.let { dates -> selectedDatesStateUpdate(dates) }
+            activeShopPart = 0
+        }
+
+        private fun selectedDatesStateUpdate(dates: Set<String>) {
+            selectedDates = dates
+        }
+
+        override suspend fun updateFamilyMembers(next: List<FamilyMember>): Unit = withContext(Dispatchers.Main) {
+            appSettings.familyMembers = next
+            familyMembers = next
+        }
+
+        override suspend fun updatePreferences(
+            stylePrompt: String?,
+            servings: Int?,
+            useSharedText: Boolean?,
+            useRecentContext: Boolean?
+        ): Unit = withContext(Dispatchers.Main) {
+            stylePrompt?.let { prompt = it; appSettings.stylePrompt = it }
+            servings?.let { val s = it.coerceIn(1, 12); appSettings.servings = s; updateDefaultServings(s) }
+            useSharedText?.let {
+                useSharedTextForPlanning = it
+                appSettings.useSharedTextForPlanning = it
+                if (!it) onSharedTextUsed()
+            }
+            if (useRecentContext != null) {
+                useChatContext = useRecentContext
+                appSettings.useRecentChatContext = useRecentContext
+            }
+        }
+
+        private fun updateDefaultServings(next: Int) {
+            servings = next
+        }
+
+        override suspend fun applyCookingRevision(revised: Meal): String = withContext(Dispatchers.Main) {
+            applyActiveCookingRevision(revised)
+        }
+
+        override suspend fun openCookingMeal(meal: Meal, stepByStep: Boolean): String = withContext(Dispatchers.Main) {
+            selectedMeal = meal
+            guideStepIndex = meal.steps.indices.firstOrNull { it !in meal.checkedSteps } ?: 0
+            lastCookingScreen = if (stepByStep && meal.steps.isNotEmpty()) "Guide" else "Cook"
+            "Prepared \"${meal.title}\" in active cooking view (tap View at the top of Agent to jump straight to it)."
+        }
+
+        override suspend fun updateActiveCookingMeal(transform: (Meal) -> Meal): String = withContext(Dispatchers.Main) {
+            val cur = selectedMeal ?: return@withContext "No recipe is currently open in Cook."
+            val changed = transform(cur)
+            updateCookingMeal(changed)
+            "Updated active cooking session for \"${changed.title}\"."
+        }
+
+        override suspend fun queueDeletion(deletion: PendingAgentDeletion): Unit = withContext(Dispatchers.Main) {
+            if (!deletion.isEmpty) {
+                pendingAgentDeletion = pendingAgentDeletion?.mergeWith(deletion) ?: deletion
+            }
+        }
+
+        override suspend fun reportProgress(activity: String): Unit = withContext(Dispatchers.Main) {
+            agentActivity = activity
+        }
+    }
+    fun confirmPendingDeletion() {
+        val pending = pendingAgentDeletion ?: return
+        pendingAgentDeletion = null
+        scope.launch {
+            val summary = withContext(Dispatchers.IO) {
+                var delBooks = 0
+                var delRecipes = 0
+                var delNotes = 0
+                pending.books.forEach { if (database.deleteBook(it.id)) delBooks++ }
+                pending.recipes.forEach { if (database.delete(it.id)) delRecipes++ }
+                pending.notes.forEach { if (database.deleteNote(it.id)) delNotes++ }
+                buildList {
+                    if (delBooks > 0) add("$delBooks book(s)")
+                    if (delRecipes > 0) add("$delRecipes recipe(s)")
+                    if (delNotes > 0) add("$delNotes note page(s)")
+                }.joinToString(", ")
+            }
+            recipes = withContext(Dispatchers.IO) { database.all() }
+            bookNotes = withContext(Dispatchers.IO) { database.allNotes() }
+            recipeBooks = withContext(Dispatchers.IO) { database.allBooks() }
+            if (selectedBookId != null && recipeBooks.none { it.id == selectedBookId }) {
+                selectedBookId = null
+            }
+            addChatMessages(ChatMessage("model", if (summary.isNotBlank()) "Deleted $summary." else "Those items were already removed."))
+        }
     }
     fun runAi(action: suspend () -> Unit) {
         if (busy) return
@@ -690,53 +834,52 @@ private fun SavorApp(
             finally { busy = false }
         }
     }
-    fun sendChat(importLinks: Boolean) {
+    fun sendAgentMessage() {
+        if (agentBusy) return
         if (!hasGeminiKey) {
-            status = "Add your Google AI Studio API key to continue."
-            settingsReturnScreen = "Chat"
+            agentStatus = "Add your Google AI Studio API key to continue."
+            settingsReturnScreen = "Agent"
             screen = "Settings"
             return
         }
         val draft = chatDraft.trim()
-        val text = draft.ifBlank { if (importLinks) inspectedRecipeDraft.orEmpty() else "" }
-        val uris = attachedPhotos
-        if (text.isBlank() && uris.isEmpty()) return
-        val urls = recipeLinks(text)
-        if (urls.isNotEmpty() && uris.isNotEmpty()) {
-            status = "Send recipe links and photos in separate messages."
-            return
+        val staged = agentAttachments
+        if (draft.isBlank() && staged.isEmpty()) return
+        val photos = staged.filterIsInstance<AgentAttachment.Photo>()
+        val question = draft.ifBlank {
+            if (photos.isNotEmpty()) "Please inspect the attached photo(s) and help me with them."
+            else "Here is the context I attached — summarize what's here and how you can help."
         }
-        val question = text.ifBlank { "Please read the recipe or note in these photo(s) and list its details." }
-        val previous = if (useChatContext) chatMessages else emptyList()
-        val cooking = cookingChat?.takeIf {
-            it.meal == selectedMeal && (it.stepIndex == null || it.stepIndex == guideStepIndex)
-        }
-        runAi {
-            val answer = when {
-                importLinks && urls.isNotEmpty() -> client.importRecipeLinks(urls, recipeLinkPattern.replace(question, "").trim())
-                urls.isNotEmpty() -> client.inspectRecipeLinks(urls, recipeLinkPattern.replace(question, "").trim())
-                else -> {
-                    val encoded = uris.map { encodeImage(context, it) }
-                    client.chat(question, previous,
-                        images = encoded,
-                        cookingContext = cooking,
-                        onCookingRevision = cooking?.let { active -> { revised -> applyCookingRevision(active, revised) } },
-                        onDeleteRequested = { recipeToDelete = it },
-                        onDeleteNoteRequested = { noteToDelete = it },
-                        allowOnlineSearch = true,
-                        foodLog = foodLog,
-                        plannedMeals = plan,
-                        foodLogDate = chatFoodDate)
-                }
+        val badges = summarizeAttachmentBadges(staged)
+        val historySnapshot = if (useChatContext) chatMessages else emptyList()
+
+        // Optimistically clear draft & staged attachments and append user message immediately so UI feels snappy
+        chatDraft = ""
+        agentAttachments = emptyList()
+        agentStatus = ""
+        agentActivity = "Thinking…"
+        agentBusy = true
+        addChatMessages(ChatMessage("user", question, photoAttached = photos.isNotEmpty(), attachments = badges))
+
+        scope.launch {
+            try {
+                val encodedImages = photos.map { encodeImage(context, it.uri) }
+                val answer = client.chat(
+                    message = question,
+                    history = historySnapshot,
+                    attachments = staged,
+                    images = encodedImages,
+                    bridge = agentBridge
+                )
+                addChatMessages(ChatMessage("model", answer))
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                agentStatus = error.message ?: "Something went wrong."
+            } finally {
+                agentBusy = false
+                agentActivity = ""
             }
-            val entry = if (importLinks) "Add recipes\n$question" else question
-            addChatMessages(ChatMessage("user", entry, photoAttached = uris.isNotEmpty()), ChatMessage("model", answer))
-            inspectedRecipeDraft = text.takeIf { urls.isNotEmpty() && !importLinks }
-            if (chatDraft.trim() == draft) chatDraft = ""
-            if (attachedPhotos == uris) attachedPhotos = emptyList()
-            recipes = database.all()
-            bookNotes = database.allNotes()
-            recipeBooks = database.allBooks()
         }
     }
     fun generateShoppingList() {
@@ -770,12 +913,12 @@ private fun SavorApp(
             containerColor = Cream,
             topBar = {
                 if (screen != "Plan") TopAppBar(
-                    title = { Text(when (screen) { "Cook" -> "Recipe"; "Guide" -> "Cook"; "Chat" -> "Gemini"; else -> screen }) },
+                    title = { Text(when (screen) { "Cook" -> "Recipe"; "Guide" -> "Cook"; else -> screen }) },
                     navigationIcon = {
-                        if (screen == "Settings" || screen == "Chat" || screen == "Cook" || screen == "Guide") {
+                        if (screen == "Settings" || screen == "Cook" || screen == "Guide") {
                             IconButton(onClick = {
                                 screen = returnScreen()
-                            }) { Icon(Icons.Default.ArrowBack, contentDescription = "Back") }
+                            }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") }
                         }
                     },
                     actions = {
@@ -790,43 +933,19 @@ private fun SavorApp(
                                 Icon(Icons.Default.PhotoCamera, contentDescription = "Take recipe photo")
                             }
                         }
-                        if (screen == "Nutrition") IconButton(onClick = {
-                            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-                                .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                                .putExtra(RecognizerIntent.EXTRA_PROMPT, "Say what you'd like to log")
-                                .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-                            try {
-                                foodDictation.launch(intent)
-                            } catch (_: ActivityNotFoundException) {
-                                openChat("Nutrition")
-                                status = "Voice input is unavailable. Type what you'd like to log."
-                            }
-                        }, enabled = !busy) {
-                            Icon(Icons.Default.Mic, contentDescription = "Dictate a food entry")
-                        }
-                        if (screen == "Nutrition") IconButton(onClick = { openChat("Nutrition") }, enabled = !busy) {
-                            Icon(Icons.Default.AutoAwesome, contentDescription = "Log food with Gemini")
-                        }
                         if (screen == "Shop" && shoppingParts.isNotEmpty()) IconButton(onClick = ::generateShoppingList, enabled = !busy && selectedDates.isNotEmpty()) {
                             Icon(Icons.Default.Refresh, contentDescription = "Rebuild shopping list")
                         }
-                        if (screen == "Chat") Box {
+                        if (screen == "Agent") Box {
                             IconButton(onClick = { showChatMenu = true }) {
-                                Icon(Icons.Default.MoreVert, contentDescription = "Chat options")
+                                Icon(Icons.Default.MoreVert, contentDescription = "Agent options")
                             }
                             DropdownMenu(expanded = showChatMenu, onDismissRequest = { showChatMenu = false }) {
                                 DropdownMenuItem(
                                     text = { Text("New chat") },
-                                    enabled = !busy && (chatMessages.isNotEmpty() || chatDraft.isNotBlank() || attachedPhotos.isNotEmpty()),
+                                    enabled = !agentBusy && (chatMessages.isNotEmpty() || chatDraft.isNotBlank() || agentAttachments.isNotEmpty()),
                                     onClick = { showChatMenu = false; resetChat() }
                                 )
-                                if (chatReturnScreen in listOf("Recipes", "Nutrition") && chatMessages.isEmpty() && savedChatMessages.isNotEmpty()) {
-                                    DropdownMenuItem(
-                                        text = { Text("Resume previous chat") },
-                                        enabled = !busy && chatDraft.isBlank() && attachedPhotos.isEmpty(),
-                                        onClick = { showChatMenu = false; chatMessages = savedChatMessages }
-                                    )
-                                }
                                 DropdownMenuItem(
                                     text = { Text(if (useChatContext) "Turn recent context off" else "Turn recent context on") },
                                     onClick = {
@@ -845,7 +964,7 @@ private fun SavorApp(
                 )
             },
             bottomBar = {
-                if (WindowInsets.ime.getBottom(density) == 0 && screen != "Settings" && screen != "Guide") {
+                if (WindowInsets.ime.getBottom(density) == 0 && screen != "Settings") {
                     Column {
                         if (screen == "Shop" && shoppingParts.isNotEmpty()) ShopExportBar(
                             activeShopPart, shoppingParts,
@@ -858,16 +977,24 @@ private fun SavorApp(
                             }
                         )
                         NavigationBar(containerColor = Panel, tonalElevation = 0.dp) {
-                            listOf("Plan" to Icons.Default.CalendarMonth, "Recipes" to Icons.Default.MenuBook,
-                                "Shop" to Icons.Default.ShoppingBasket, "Nutrition" to Icons.Default.Insights).forEach { (label, icon) ->
+                            listOf(
+                                "Plan" to Icons.Default.CalendarMonth,
+                                "Recipes" to Icons.AutoMirrored.Filled.MenuBook,
+                                "Shop" to Icons.Default.ShoppingBasket,
+                                "Nutrition" to Icons.Default.Insights,
+                                "Agent" to Icons.Default.AutoAwesome
+                            ).forEach { (label, icon) ->
                                 val selectedDestination = when (screen) {
                                     "Cook" -> cookReturnScreen
-                                    "Chat" -> if (chatReturnScreen == "Guide") {
-                                        if (guideReturnScreen == "Cook") cookReturnScreen else "Recipes"
-                                    } else if (chatReturnScreen == "Cook") cookReturnScreen else chatReturnScreen
+                                    "Guide" -> if (guideReturnScreen == "Cook") cookReturnScreen else guideReturnScreen
                                     else -> screen
                                 }
-                                NavigationBarItem(selected = selectedDestination == label, onClick = { screen = label }, icon = { Icon(icon, label) }, label = { Text(label) })
+                                NavigationBarItem(
+                                    selected = selectedDestination == label,
+                                    onClick = { screen = label },
+                                    icon = { Icon(icon, label) },
+                                    label = { Text(label) }
+                                )
                             }
                         }
                     }
@@ -875,7 +1002,7 @@ private fun SavorApp(
             }
         ) { padding ->
             when (screen) {
-                "Nutrition" -> NutritionScreen(Modifier.padding(padding), foodLog, nutritionDate) { nutritionDate = it }
+                "Nutrition" -> NutritionScreen(Modifier.padding(padding), foodLog, nutritionDate, familyMembers) { nutritionDate = it }
                 "Plan" -> WeekScreen(
                     Modifier.padding(padding), plan, visibleWeekStart, focusedDate, expandedMealIds, busy, status, hasGeminiKey, sharedMealText.isNotBlank() && useSharedTextForPlanning,
                     familyMembers = familyMembers,
@@ -891,7 +1018,7 @@ private fun SavorApp(
                     },
                     onFocusDate = { focusedDate = it },
                     onToggleExpanded = { id -> expandedMealIds = if (id in expandedMealIds) expandedMealIds - id else expandedMealIds + id },
-                    onCook = { openMeal(it, "Plan") },
+                    onCook = { lastCookingScreen = "Cook"; openMeal(it, "Plan") },
                     onReplace = { mealToReplace = it },
                     onSaveRecipe = { saveMealToRecipes(it) },
                     onGenerate = {
@@ -931,7 +1058,6 @@ private fun SavorApp(
                         recipes = database.all()
                         bookNotes = database.allNotes()
                     },
-                    onOpenGemini = { openChat("Recipes") },
                     onScanBook = {
                         scanTargetBookId = selectedBookId
                         showScanSetup = true
@@ -947,6 +1073,7 @@ private fun SavorApp(
                     onFixRecipe = { recipe -> runAi { recipeFixPreview = recipe to client.fixRecipe(recipe) } },
                     onAddToPlan = { recipe, count -> recipeToPlan = recipe to count },
                     onStartCooking = { recipe, count ->
+                        lastCookingScreen = "Guide"
                         startGuide(recipe.asMeal("recipe-${recipe.id}", servingCount = count), "Recipes")
                     },
                     onRate = { recipe, rating ->
@@ -970,32 +1097,43 @@ private fun SavorApp(
                     onSelectDates = { selectedDates = it },
                     onGenerate = ::generateShoppingList,
                     onOpenPlan = { screen = "Plan" },
-                    onOpenMeal = { openMeal(it, "Shop") },
+                    onOpenMeal = { lastCookingScreen = "Cook"; openMeal(it, "Shop") },
                     onToggleItem = { id ->
                         val checked = shopping.checkedItemIds
                         saveShopping(shopping.copy(checkedItemIds = if (id in checked) checked - id else checked + id))
                     },
                     onEditItem = { id, text -> saveShopping(shopping.editItem(id, text)) }
                 )
-                "Chat" -> ChatScreen(
-                    Modifier.padding(padding).imePadding(), chatMessages, chatDraft, attachedPhotos, busy, status,
-                    isNutrition = chatReturnScreen == "Nutrition",
-                    cookingLabel = cookingChat?.label,
-                    onClearCookingContext = { cookingChat = null },
-                    onDraftChange = { chatDraft = it },
-                    onPickPhoto = { photoPicker.launch("image/*") },
-                    onRemovePhotos = { attachedPhotos = emptyList() },
-                    canImport = attachedPhotos.isEmpty() && (recipeLinks(chatDraft).isNotEmpty() ||
-                        (chatDraft.isBlank() && inspectedRecipeDraft != null)),
-                    onSaveCookingNote = cookingChat?.let { { answer ->
-                        selectedMeal?.let { meal ->
-                            updateCookingMeal(meal.copy(notes = listOf(meal.notes, answer)
-                                .filter(String::isNotBlank).distinct().joinToString("\n\n")))
-                            status = "Saved to cooking notes."
+                "Agent" -> AgentScreen(
+                    modifier = Modifier.padding(padding).imePadding(),
+                    messages = chatMessages,
+                    draft = chatDraft,
+                    attachments = agentAttachments,
+                    busy = agentBusy,
+                    activityLabel = agentActivity,
+                    status = agentStatus,
+                    pendingDeletion = pendingAgentDeletion,
+                    recipes = recipes,
+                    bookNotes = bookNotes,
+                    recipeBooks = recipeBooks,
+                    plan = plan,
+                    visibleWeekStart = visibleWeekStart,
+                    nutritionDate = nutritionDate,
+                    shopping = shopping,
+                    familyMembers = familyMembers,
+                    activeCookingContext = activeCookingContext(),
+                    onOpenActiveCooking = selectedMeal?.let {
+                        {
+                            screen = if (lastCookingScreen == "Guide" && it.steps.isNotEmpty()) "Guide" else "Cook"
                         }
-                    } },
-                    onImport = { sendChat(importLinks = true) },
-                    onSend = { sendChat(importLinks = false) }
+                    },
+                    onDraftChange = { chatDraft = it },
+                    onAttachmentsChange = { agentAttachments = it },
+                    onPickPhotos = { photoPicker.launch("image/*") },
+                    onVoiceInput = ::launchAgentVoiceInput,
+                    onConfirmDeletion = ::confirmPendingDeletion,
+                    onDismissDeletion = { pendingAgentDeletion = null },
+                    onSend = ::sendAgentMessage
                 )
                 "Settings" -> SettingsScreen(
                     Modifier.padding(padding), hasGeminiKey, prompt, refineText, servings, useSharedTextForPlanning, busy, status,
@@ -1031,21 +1169,21 @@ private fun SavorApp(
                     onExportBook = { showBookExportDialog = true }
                 )
                 "Cook" -> selectedMeal?.let { meal ->
-                    CookScreen(Modifier.padding(padding), meal, busy, status,
-                        onStartCooking = { startGuide(meal, "Cook") },
+                    CookScreen(Modifier.padding(padding), meal, status,
+                        onStartCooking = { lastCookingScreen = "Guide"; startGuide(meal, "Cook") },
                         onAddIngredient = { addMissingIngredient(meal, it) },
-                        onMealChange = ::updateCookingMeal,
-                        onAsk = { openChat("Cook", CookingChatContext(meal)) }
+                        onMealChange = ::updateCookingMeal
                     )
                 }
                 "Guide" -> selectedMeal?.takeIf { it.steps.isNotEmpty() }?.let { meal ->
                     key(meal.id, meal.steps, meal.ingredients, meal.servingCount) {
-                        CookingGuide(Modifier.padding(padding), meal, hasGeminiKey, canAsk = !busy,
+                        CookingGuide(Modifier.padding(padding), meal, hasGeminiKey,
                             index = guideStepIndex,
                             onIndexChange = { guideStepIndex = it },
                             onAddIngredient = { addMissingIngredient(meal, it) },
-                            onAsk = { instruction, amounts ->
-                                openChat("Guide", CookingChatContext(meal, guideStepIndex, instruction, amounts))
+                            onActiveStepDetail = { instruction, amounts ->
+                                activeStepInstruction = instruction
+                                activeStepAmounts = amounts
                             },
                             loadGuide = { recipe ->
                                 val cacheKey = listOf(geminiModel, recipe.title, recipe.ingredients, recipe.steps, recipe.servings, recipe.servingCount)
@@ -1056,7 +1194,10 @@ private fun SavorApp(
                                 if (guideReturnScreen == "Cook") savePlan(plan.map { if (it.id == meal.id) done else it })
                                 selectedMeal = done
                             },
-                            onFinish = { screen = guideReturnScreen }
+                            onFinish = {
+                                lastCookingScreen = "Cook"
+                                screen = guideReturnScreen
+                            }
                         )
                     }
                 }
@@ -1160,38 +1301,7 @@ private fun SavorApp(
                 confirmButton = { TextButton(onClick = { mealToReplace = null; chooseRecipe = false }) { Text("Cancel") } }
             )
         }
-        if (screen == "Chat") recipeToDelete?.let { recipe ->
-            AlertDialog(
-                onDismissRequest = { recipeToDelete = null },
-                title = { Text("Delete recipe?") },
-                text = { Text(recipe.title) },
-                confirmButton = {
-                    TextButton(onClick = {
-                        val deleted = database.delete(recipe.id)
-                        recipes = database.all()
-                        recipeToDelete = null
-                        addChatMessages(ChatMessage("model", if (deleted) "Deleted ${recipe.title}." else "That recipe is no longer saved."))
-                    }) { Text("Delete", color = Terracotta) }
-                },
-                dismissButton = { TextButton(onClick = { recipeToDelete = null }) { Text("Cancel") } }
-            )
-        }
-        if (screen == "Chat") noteToDelete?.let { note ->
-            AlertDialog(
-                onDismissRequest = { noteToDelete = null },
-                title = { Text("Delete note page?") },
-                text = { Text(note.title) },
-                confirmButton = {
-                    TextButton(onClick = {
-                        val deleted = database.deleteNote(note.id)
-                        bookNotes = database.allNotes()
-                        noteToDelete = null
-                        addChatMessages(ChatMessage("model", if (deleted) "Deleted note page ${note.title}." else "That note page is no longer saved."))
-                    }) { Text("Delete", color = Terracotta) }
-                },
-                dismissButton = { TextButton(onClick = { noteToDelete = null }) { Text("Cancel") } }
-            )
-        }
+
         if (showScanSetup) {
             AlertDialog(
                 onDismissRequest = { showScanSetup = false },
@@ -1519,9 +1629,9 @@ private fun MealCard(meal: Meal, expanded: Boolean, onExpand: () -> Unit, onCook
 }
 
 @Composable
-private fun CookScreen(modifier: Modifier, meal: Meal, busy: Boolean, status: String,
+private fun CookScreen(modifier: Modifier, meal: Meal, status: String,
                        onStartCooking: () -> Unit, onAddIngredient: (String) -> Unit,
-                       onMealChange: (Meal) -> Unit, onAsk: () -> Unit) {
+                       onMealChange: (Meal) -> Unit) {
     Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Text(meal.title, fontSize = 27.sp, fontWeight = FontWeight.Bold, color = Ink)
         Text(meal.summary, color = Muted)
@@ -1558,11 +1668,6 @@ private fun CookScreen(modifier: Modifier, meal: Meal, busy: Boolean, status: St
                     onMealChange(meal.copy(checkedSteps = if (checked) meal.checkedSteps + index else meal.checkedSteps - index))
                 }
             }
-        }
-        TextButton(onClick = onAsk, enabled = !busy) {
-            Icon(Icons.Default.AutoAwesome, contentDescription = null)
-            Spacer(Modifier.width(7.dp))
-            Text("Ask Gemini")
         }
         SectionTitle("Cooking notes")
         OutlinedTextField(meal.notes, { onMealChange(meal.copy(notes = it)) }, modifier = Modifier.fillMaxWidth().heightIn(min = 100.dp), placeholder = { Text("Timing, substitutions, or what to change next time…") }, shape = RoundedCornerShape(15.dp))
@@ -1622,7 +1727,6 @@ private fun RecipesScreen(
     onSaveBook: (RecipeBook) -> Unit,
     onDeleteBook: (RecipeBook) -> Unit,
     onAttachToBook: (Long, Set<Long>, Set<Long>) -> Unit,
-    onOpenGemini: () -> Unit,
     onScanBook: () -> Unit,
     onExportBook: () -> Unit,
     onEstimateNutrition: (List<Recipe>) -> Unit,
@@ -1769,9 +1873,6 @@ private fun RecipesScreen(
                         DropdownMenuItem(text = { Text("Add recipe") }, onClick = { showAddMenu = false; adding = true })
                         DropdownMenuItem(text = { Text("Add text page / note") }, onClick = { showAddMenu = false; addingNote = true })
                     }
-                }
-                IconButton(enabled = !busy, onClick = onOpenGemini) {
-                    Icon(Icons.Default.AutoAwesome, contentDescription = "Chat with book", tint = Olive)
                 }
             }
         }
@@ -2002,113 +2103,7 @@ private fun RecipesScreen(
     }
 }
 
-@Composable
-private fun ChatScreen(
-    modifier: Modifier,
-    messages: List<ChatMessage>,
-    draft: String,
-    photos: List<Uri>,
-    busy: Boolean,
-    status: String,
-    isNutrition: Boolean,
-    cookingLabel: String?,
-    onClearCookingContext: () -> Unit,
-    onDraftChange: (String) -> Unit,
-    onPickPhoto: () -> Unit,
-    onRemovePhotos: () -> Unit,
-    canImport: Boolean,
-    onSaveCookingNote: ((String) -> Unit)?,
-    onImport: () -> Unit,
-    onSend: () -> Unit
-) {
-    val listState = rememberLazyListState()
-    LaunchedEffect(messages.size, busy) {
-        if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex)
-    }
-    Column(modifier.fillMaxSize()) {
-        if (messages.isEmpty()) {
-            val hint = if (isNutrition) "Try “Log one Snickers bar.”"
-                else "Ask about your recipe book, update recipes or note pages, attach photos, or paste a recipe link."
-            Text(hint, color = Muted, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp))
-        }
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            itemsIndexed(messages, key = { index, message -> "$index-${message.role}" }) { index, message ->
-                val isUser = message.role == "user"
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start) {
-                    Surface(
-                        color = if (isUser) PanelRaised else Panel,
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.widthIn(max = 330.dp)
-                    ) {
-                        Column(Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(if (isUser) "YOU" else "GEMINI", color = if (isUser) Olive else Terracotta, fontWeight = FontWeight.Bold, fontSize = 10.sp, letterSpacing = 1.sp)
-                            if (message.photoAttached) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                    Icon(Icons.Default.Image, null, tint = Muted, modifier = Modifier.size(17.dp))
-                                    Text("Photo(s) attached", color = Muted, fontSize = 11.sp)
-                                }
-                            }
-                            val text = remember(message) {
-                                if (isUser) AnnotatedString(message.text) else replyWithSourceLinks(message.text)
-                            }
-                            SelectionContainer { Text(text, color = Ink, fontSize = 14.sp) }
-                            if (!isUser && index == messages.lastIndex && onSaveCookingNote != null) {
-                                TextButton(onClick = { onSaveCookingNote(message.text) }, enabled = !busy) {
-                                    Text("Save to cooking notes")
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if (busy) item { Text("Gemini is thinking…", color = Muted, fontSize = 12.sp) }
-        }
-        if (status.isNotBlank() && !busy && status != "Done") {
-            Text(status, color = if (status.contains("error", true) || status.contains("key", true)) Terracotta else Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 18.dp, vertical = 4.dp))
-        }
-        Surface(color = Panel) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-                if (cookingLabel != null) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(cookingLabel, color = Olive, fontSize = 12.sp, maxLines = 1, modifier = Modifier.weight(1f))
-                        IconButton(onClick = onClearCookingContext, enabled = !busy, modifier = Modifier.size(40.dp)) {
-                            Icon(Icons.Default.Close, "Remove cooking context", tint = Muted)
-                        }
-                    }
-                }
-                if (canImport) {
-                    TextButton(onClick = onImport, enabled = !busy) { Text("Add recipes") }
-                }
-                if (photos.isNotEmpty()) {
-                    Row(Modifier.fillMaxWidth().padding(bottom = 5.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.Image, null, tint = Olive, modifier = Modifier.size(18.dp))
-                        Text("${photos.size} photo(s) ready to send", color = Muted, fontSize = 12.sp, modifier = Modifier.weight(1f).padding(start = 6.dp))
-                        IconButton(onClick = onRemovePhotos, modifier = Modifier.size(32.dp)) { Icon(Icons.Default.Close, "Remove photos", tint = Muted) }
-                    }
-                }
-                Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    IconButton(onClick = onPickPhoto, enabled = !busy) { Icon(Icons.Default.AttachFile, "Attach photos", tint = Olive) }
-                    OutlinedTextField(
-                        value = draft,
-                        onValueChange = onDraftChange,
-                        modifier = Modifier.weight(1f),
-                        placeholder = { Text(if (isNutrition) "Log food or ask about nutrition…" else "Chat with your recipe book…") },
-                        maxLines = 4,
-                        shape = RoundedCornerShape(18.dp)
-                    )
-                    IconButton(onClick = onSend, enabled = !busy && (draft.isNotBlank() || photos.isNotEmpty())) {
-                        Icon(Icons.AutoMirrored.Filled.Send, "Send to Gemini", tint = Olive)
-                    }
-                }
-            }
-        }
-    }
-}
+
 
 @Composable
 private fun ShoppingScreen(modifier: Modifier, plan: List<Meal>, selected: Set<String>, shopping: ShoppingListSnapshot,
@@ -2401,21 +2396,8 @@ private fun SectionTitle(title: String) {
     Text(title, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = Ink)
 }
 
-private val recipeLinkPattern = Regex("""https?://[^\s<>"',]+""", RegexOption.IGNORE_CASE)
-
-private fun recipeLinks(text: String): List<String> = recipeLinkPattern.findAll(text)
-    .map { it.value.trimEnd('.', ';', ')', ']', '}') }.distinct().toList()
-
 private fun Recipe.matchesCookingMeal(meal: Meal): Boolean =
     ingredients == meal.ingredients && steps == meal.steps && servings == meal.servings
-
-private fun replyWithSourceLinks(text: String) = buildAnnotatedString {
-    append(text)
-    Regex("^https?://[^\\s<>]+$", setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE)).findAll(text).forEach { match ->
-        addLink(LinkAnnotation.Url(match.value, TextLinkStyles(style = SpanStyle(color = Olive, textDecoration = TextDecoration.Underline))),
-            match.range.first, match.range.last + 1)
-    }
-}
 
 private suspend fun encodeImage(context: Context, uri: Uri): Pair<String, String> = withContext(Dispatchers.IO) {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }

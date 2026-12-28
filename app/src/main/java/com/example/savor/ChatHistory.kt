@@ -15,7 +15,12 @@ class ChatHistory(context: Context) {
             val role = item.optString("role")
             val text = item.optString("text")
             if (role !in setOf("user", "model") || text.isBlank()) null
-            else ChatMessage(role, text.take(MAX_MESSAGE_CHARS), photoAttached = item.optBoolean("photoAttached"))
+            else {
+                val hasPhoto = item.optBoolean("photoAttached")
+                val savedAttachments = item.optJSONArray("attachments").toStrings()
+                val badges = if (savedAttachments.isEmpty() && hasPhoto) listOf("Photo(s)") else savedAttachments
+                ChatMessage(role, text.take(MAX_MESSAGE_CHARS), photoAttached = hasPhoto, attachments = badges)
+            }
         }.takeLast(MAX_MESSAGES)
     }
 
@@ -23,6 +28,7 @@ class ChatHistory(context: Context) {
         val json = JSONArray(messages.takeLast(MAX_MESSAGES).map { message ->
             JSONObject().put("role", message.role).put("text", message.text.take(MAX_MESSAGE_CHARS))
                 .put("photoAttached", message.photoAttached)
+                .put("attachments", JSONArray(message.attachments))
         })
         prefs.edit().putString(KEY, json.toString()).apply()
     }
