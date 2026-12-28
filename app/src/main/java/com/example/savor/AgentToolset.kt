@@ -838,35 +838,21 @@ internal class AgentToolset(
     private fun buildPlanDaysSummary(meals: List<Meal>, household: List<FamilyMember>, includeMealPortions: Boolean): JSONObject {
         val year = LocalDate.now().year
         val byDay = meals.groupBy { it.date }.mapValues { (_, dayMeals) ->
-            val portions = household.calculatePortionPlans(year, dayMeals)
+            val portions = household.allocateWholeServings(year, dayMeals)
             JSONObject()
-                .put("calories", dayMeals.sumOf { it.calories })
-                .put("protein", dayMeals.sumOf { it.protein })
-                .put("carbs", dayMeals.sumOf { it.carbs })
-                .put("fat", dayMeals.sumOf { it.fat })
-                .put("fiber", dayMeals.sumOf { it.fiber })
+                .put("base_1_serving_calories", dayMeals.sumOf { it.calories })
+                .put("base_1_serving_protein", dayMeals.sumOf { it.protein })
+                .put("base_1_serving_fiber", dayMeals.sumOf { it.fiber })
                 .apply {
                     if (portions.isNotEmpty()) {
-                        put("family_portions", JSONArray(portions.map { p ->
+                        put("family_daily_totals", JSONArray(portions.map { p ->
                             val totals = p.dayMacros(dayMeals)
                             JSONObject()
                                 .put("name", p.member.name)
-                                .put("portion_multiplier", p.multiplierLabel)
-                                .put("batch_share_percent", p.batchSharePercent)
-                                .put("daily_intake", JSONObject()
-                                    .put("calories", totals.calories)
-                                    .put("protein", totals.protein)
-                                    .put("carbs", totals.carbs)
-                                    .put("fat", totals.fat)
-                                    .put("fiber", totals.fiber))
-                                .put("daily_target", p.targets?.let { t ->
-                                    JSONObject()
-                                        .put("calories", t.calories)
-                                        .put("protein", t.protein)
-                                        .put("carbs", t.carbs)
-                                        .put("fat", t.fat)
-                                        .put("fiber", t.fiber)
-                                } ?: JSONObject.NULL)
+                                .put("calories", totals.calories)
+                                .put("target_calories", p.targets?.calories ?: JSONObject.NULL)
+                                .put("protein", totals.protein)
+                                .put("fiber", totals.fiber)
                         }))
                     }
                 }
@@ -876,8 +862,7 @@ internal class AgentToolset(
                         .put("type", m.type)
                         .put("title", m.title)
                         .put("serving_size", m.servingSize)
-                        .put("summary", m.summary)
-                        .put("batch_servings", m.servingCount)
+                        .put("servings_cooked", m.servingCount)
                         .put("recipe_id", m.recipeId ?: JSONObject.NULL)
                         .put("calories", m.calories)
                         .put("protein", m.protein)
@@ -886,15 +871,7 @@ internal class AgentToolset(
                         .put("fiber", m.fiber)
                         .apply {
                             if (includeMealPortions && portions.isNotEmpty()) {
-                                put("member_portions", JSONArray(portions.map { p ->
-                                    val mm = p.mealMacros(m)
-                                    JSONObject()
-                                        .put("name", p.member.name)
-                                        .put("portion", p.mealPortionDetail(m))
-                                        .put("calories", mm.calories)
-                                        .put("protein", mm.protein)
-                                        .put("fiber", mm.fiber)
-                                }))
+                                put("servings_per_person", JSONObject(portions.associate { it.member.name to it.servingsFor(m) }))
                             }
                         }
                 }))
@@ -914,13 +891,13 @@ internal class AgentToolset(
             .filter { it.date >= startStr && it.date <= endStr }
             .sortedWith(compareBy({ it.date }, { validMealTypes.indexOf(it.type) }))
         val household = bridge.currentFamilyMembers()
-        val standardTarget = household.standardDailyTargets(LocalDate.now().year)
+        val baseTarget = household.baseOneServingDailyTargets(LocalDate.now().year)
 
         return JSONObject()
             .put("start_date", startStr)
             .put("end_date", endStr)
             .put("total_meals", meals.size)
-            .put("standard_1x_daily_target", standardTarget?.let { t ->
+            .put("base_1_serving_daily_target", baseTarget?.let { t ->
                 JSONObject().put("calories", t.calories).put("protein", t.protein)
                     .put("carbs", t.carbs).put("fat", t.fat).put("fiber", t.fiber)
             } ?: JSONObject.NULL)
@@ -946,51 +923,36 @@ internal class AgentToolset(
             recentPlan = currentPlan,
             familyNutrition = household.planningTargets(year),
             servings = servings
-        )
+        ).withWholeFamilyBatchServings(household, year)
         val merged = currentPlan.filterNot { it.date in targetDates } + generated
         bridge.updatePlan(merged, focusDate = weekStart.toString(), selectDates = targetDates)
 
         val dayGroups = generated.groupBy { it.date }
         val dayCount = dayGroups.size.coerceAtLeast(1)
-        val avgStd = JSONObject()
-            .put("calories", generated.sumOf { it.calories } / dayCount)
-            .put("protein", generated.sumOf { it.protein } / dayCount)
-            .put("carbs", generated.sumOf { it.carbs } / dayCount)
-            .put("fat", generated.sumOf { it.fat } / dayCount)
-            .put("fiber", generated.sumOf { it.fiber } / dayCount)
-
         val memberSummaries = household.map { member ->
-            var sumKcal = 0; var sumP = 0; var sumC = 0; var sumF = 0; var sumFib = 0
-            var sumMult = 0.0; var sumShare = 0
+            var sumKcal = 0; var sumP = 0; var sumFib = 0
             dayGroups.values.forEach { dMeals ->
-                val planForMember = household.calculatePortionPlans(year, dMeals).first { it.member.id == member.id }
+                val planForMember = household.allocateWholeServings(year, dMeals).first { it.member.id == member.id }
                 val dm = planForMember.dayMacros(dMeals)
-                sumKcal += dm.calories; sumP += dm.protein; sumC += dm.carbs; sumF += dm.fat; sumFib += dm.fiber
-                sumMult += planForMember.multiplier; sumShare += planForMember.batchSharePercent
+                sumKcal += dm.calories; sumP += dm.protein; sumFib += dm.fiber
             }
             val target = member.nutritionTargets(year)
             JSONObject()
                 .put("name", member.name)
-                .put("avg_portion_multiplier", "${formatMultiplier(sumMult / dayCount)}×")
-                .put("avg_batch_share_percent", sumShare / dayCount)
-                .put("weekly_avg_daily_intake", JSONObject()
-                    .put("calories", sumKcal / dayCount).put("protein", sumP / dayCount)
-                    .put("carbs", sumC / dayCount).put("fat", sumF / dayCount).put("fiber", sumFib / dayCount))
-                .put("daily_target", target?.let { t ->
-                    JSONObject().put("calories", t.calories).put("protein", t.protein)
-                        .put("carbs", t.carbs).put("fat", t.fat).put("fiber", t.fiber)
-                } ?: JSONObject.NULL)
+                .put("avg_daily_calories", sumKcal / dayCount)
+                .put("target_calories", target?.calories ?: JSONObject.NULL)
+                .put("avg_daily_protein", sumP / dayCount)
+                .put("target_protein", target?.protein ?: JSONObject.NULL)
+                .put("avg_daily_fiber", sumFib / dayCount)
         }
 
-        val msg = "Generated nutrient-balanced 7-day meal plan (28 meals) for the week of $weekStart."
+        val msg = "Generated 7-day meal plan for $weekStart."
         changes += msg
         return JSONObject()
             .put("week_start", weekStart.toString())
             .put("meals_generated", generated.size)
-            .put("batch_servings_per_recipe", servings)
-            .put("weekly_avg_1x_standard_serving", avgStd)
-            .put("family_member_portion_and_nutrient_summary", JSONArray(memberSummaries))
-            .put("days", buildPlanDaysSummary(generated, household, includeMealPortions = false))
+            .put("family_summary", JSONArray(memberSummaries))
+            .put("days", buildPlanDaysSummary(generated, household, includeMealPortions = true))
     }
 
     private suspend fun bulkUpdateMealPlan(args: JSONObject, changes: MutableList<String>): JSONObject {

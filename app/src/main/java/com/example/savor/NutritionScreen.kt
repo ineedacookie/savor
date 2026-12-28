@@ -88,9 +88,9 @@ internal fun NutritionScreen(
                         val loggedCalories = daily.nutrientTotal("calories")
                         activeTargets.forEach { (memberName, target) ->
                             val remaining = (target.calories - loggedCalories).toInt()
-                            val remText = if (remaining >= 0) "$remaining kcal left" else "${-remaining} kcal over"
+                            val remText = if (remaining >= 0) "$remaining left" else "${-remaining} over"
                             Text(
-                                text = "$memberName target: ${target.compactLabel()} ($remText)",
+                                text = "$memberName: ${target.calories} kcal goal ($remText)",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

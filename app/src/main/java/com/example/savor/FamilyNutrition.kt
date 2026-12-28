@@ -6,10 +6,10 @@ import kotlin.math.roundToInt
 
 internal enum class NutritionSex(val label: String) { Female("Female"), Male("Male") }
 internal enum class ActivityLevel(val label: String, val multiplier: Double, val detail: String) {
-    Inactive("Inactive", 1.2, "Desk / mostly sitting, little intentional exercise"),
-    LowActive("Low active", 1.375, "Light exercise or walking 1–3 days/week"),
+    Inactive("Inactive", 1.2, "Mostly sitting, little exercise"),
+    LowActive("Low active", 1.375, "Light exercise 1–3 days/week"),
     Active("Active", 1.55, "Moderate exercise 3–5 days/week"),
-    VeryActive("Very active", 1.725, "Hard exercise 6–7 days/week or physical job")
+    VeryActive("Very active", 1.725, "Hard exercise 6–7 days/week")
 }
 internal enum class WeightGoal(val label: String) { Lose("Lose weight"), Maintain("Maintain"), Gain("Gain weight") }
 
@@ -24,21 +24,15 @@ internal data class FamilyMember(
     val goal: WeightGoal,
     val useTargets: Boolean
 ) {
-    fun isAdult(year: Int) = year - birthYear >= 20 // With only a birth year, part of the 19th year may still be age 18.
+    fun isAdult(year: Int) = year - birthYear >= 20
 
     fun bmi(): Double {
         val heightM = heightCm / 100.0
         return if (heightM > 0.0) weightKg / (heightM * heightM) else 0.0
     }
 
-    // Prevent weight-loss deficits only when already near the WHO underweight boundary (BMI < 19.0).
     fun canSetLossGoal(year: Int) = isAdult(year) && bmi() >= 19.0
 
-    /**
-     * Mifflin-St Jeor resting metabolic rate × standard activity multiplier (TDEE).
-     * Endorsed by the Academy of Nutrition and Dietetics for accurate adult energy estimates,
-     * avoiding the high-BMI overestimation of total-mass doubly-labeled-water EER equations.
-     */
     fun maintenanceCalories(year: Int): Double? {
         if (!isAdult(year)) return null
         val age = year - birthYear
@@ -61,7 +55,6 @@ internal data class FamilyMember(
             WeightGoal.Gain -> tdee + WEIGHT_GAIN_SURPLUS_KCAL
         }
         if (!energy.isFinite() || energy < 1000.0) return null
-        // Higher protein share during weight loss (25%) preserves lean mass and improves satiety.
         val proteinShare = if (goal == WeightGoal.Lose && canSetLossGoal(year)) 0.25 else 0.20
         val carbShare = if (goal == WeightGoal.Lose && canSetLossGoal(year)) 0.45 else 0.50
         val fatShare = 0.30
@@ -100,208 +93,163 @@ internal data class NutritionTargets(
     val fiber: Int,
     val maintenanceCalories: Int = calories
 ) {
-    fun label(): String {
+    fun label(): String =
+        "$calories kcal · ${protein}g P · ${carbs}g C · ${fat}g F · ${fiber}g fib"
+
+    fun detailLabel(): String {
         val delta = calories - maintenanceCalories
-        val goalNote = when {
-            delta < 0 -> " (${delta} kcal/day from ≈$maintenanceCalories maintenance)"
-            delta > 0 -> " (+$delta kcal/day from ≈$maintenanceCalories maintenance)"
+        val note = when {
+            delta < 0 -> " ($delta from $maintenanceCalories)"
+            delta > 0 -> " (+$delta from $maintenanceCalories)"
             else -> ""
         }
-        return "≈$calories kcal$goalNote · ≈$protein g protein · ≈$carbs g carbs · ≈$fat g fat · ≈$fiber g fiber"
+        return "$calories kcal$note · ${protein}g P · ${carbs}g C · ${fat}g F · ${fiber}g fib"
     }
 
-    fun compactLabel(): String =
-        "≈$calories kcal · ≈$protein g P · ≈$carbs g C · ≈$fat g F · ≈$fiber g fiber"
+    fun compactLabel(): String = label()
 }
 
-internal data class MemberPortionPlan(
+/**
+ * Whole-number serving plan for a single family member across a day's meals.
+ * Every person always gets whole servings (1, 2, or 3) of each meal — never awkward decimals.
+ */
+internal data class MemberWholePortions(
     val member: FamilyMember,
     val targets: NutritionTargets?,
-    val multiplier: Double,
-    val batchSharePercent: Int
+    val servingsByMealId: Map<String, Int>
 ) {
-    val multiplierLabel: String get() = "${formatMultiplier(multiplier)}×"
-
-    fun mealMacros(meal: Meal): NutritionTargets = NutritionTargets(
-        calories = (meal.calories * multiplier).roundToInt(),
-        protein = (meal.protein * multiplier).roundToInt(),
-        carbs = (meal.carbs * multiplier).roundToInt(),
-        fat = (meal.fat * multiplier).roundToInt(),
-        fiber = (meal.fiber * multiplier).roundToInt()
-    )
+    fun servingsFor(meal: Meal): Int = servingsByMealId[meal.id] ?: 1
 
     fun dayMacros(dayMeals: List<Meal>): NutritionTargets = NutritionTargets(
-        calories = (dayMeals.sumOf { it.calories } * multiplier).roundToInt(),
-        protein = (dayMeals.sumOf { it.protein } * multiplier).roundToInt(),
-        carbs = (dayMeals.sumOf { it.carbs } * multiplier).roundToInt(),
-        fat = (dayMeals.sumOf { it.fat } * multiplier).roundToInt(),
-        fiber = (dayMeals.sumOf { it.fiber } * multiplier).roundToInt()
+        calories = dayMeals.sumOf { it.calories * servingsFor(it) },
+        protein = dayMeals.sumOf { it.protein * servingsFor(it) },
+        carbs = dayMeals.sumOf { it.carbs * servingsFor(it) },
+        fat = dayMeals.sumOf { it.fat * servingsFor(it) },
+        fiber = dayMeals.sumOf { it.fiber * servingsFor(it) }
     )
-
-    fun mealPortionDetail(meal: Meal): String {
-        val base = meal.servingSize.trim()
-        return if (base.isNotBlank()) {
-            base.scalePortionDescription(multiplier)
-        } else {
-            "$multiplierLabel standard serving ($batchSharePercent% of batch)"
-        }
-    }
 }
 
 /**
- * Computes the 1.0× standard-serving daily macro target for the household.
- * Uses the arithmetic mean of target calories so that individual portion multipliers sum to the
- * household serving count, while matching the highest protein-per-kcal and fiber-per-kcal density
- * needed by any member so nobody falls short on protein or fiber at their calorie portion.
+ * Base 1-serving daily target: anchored to the smallest adult calorie target in the household
+ * so that 1 whole serving per meal fits the lowest-calorie member without fractional splitting,
+ * while members with higher targets receive +1 whole serving on the snack or meal(s) that match their gap.
  */
-internal fun List<FamilyMember>.standardDailyTargets(year: Int): NutritionTargets? {
+internal fun List<FamilyMember>.baseOneServingDailyTargets(year: Int): NutritionTargets? {
     val memberTargets = mapNotNull { it.nutritionTargets(year) }
     if (memberTargets.isEmpty()) return null
-    val avgCalories = memberTargets.map { it.calories }.average()
-    val avgMaint = memberTargets.map { it.maintenanceCalories }.average()
+    val baseCalories = memberTargets.minOf { it.calories }.toDouble()
     val maxProteinDensity = memberTargets.maxOf { it.protein.toDouble() / it.calories.coerceAtLeast(1) }
     val maxFiberDensity = memberTargets.maxOf { it.fiber.toDouble() / it.calories.coerceAtLeast(1) }
-    val avgCarbs = memberTargets.map { it.carbs }.average()
-    val avgFat = memberTargets.map { it.fat }.average()
     return NutritionTargets(
-        calories = avgCalories.roundToInt(),
-        protein = maxOf(memberTargets.map { it.protein }.average(), avgCalories * maxProteinDensity).roundToInt(),
-        carbs = avgCarbs.roundToInt(),
-        fat = avgFat.roundToInt(),
-        fiber = maxOf(memberTargets.map { it.fiber }.average(), avgCalories * maxFiberDensity, 26.0).roundToInt(),
-        maintenanceCalories = avgMaint.roundToInt()
+        calories = baseCalories.roundToInt(),
+        protein = (baseCalories * maxProteinDensity).roundToInt(),
+        carbs = (baseCalories * 0.45 / 4.0).roundToInt(),
+        fat = (baseCalories * 0.30 / 9.0).roundToInt(),
+        fiber = maxOf(baseCalories * maxFiberDensity, 24.0).roundToInt()
     )
 }
 
 /**
- * Computes per-person portion multipliers and exact % share of the cooked family batch.
- * When a full day of meals is planned (>=3 meals and >=900 kcal per standard serving), multipliers
- * adjust dynamically to that day's actual calorie total so each member still lands on their daily goal.
+ * Allocates whole integer servings (1, 2, or 3) per meal for each family member.
+ * Everyone starts with 1 serving of each meal. If a member's daily calorie target is higher
+ * and adding +1 whole serving of a snack or meal brings them strictly closer to their target,
+ * whole extra servings are added cleanly.
  */
-internal fun List<FamilyMember>.calculatePortionPlans(
+internal fun List<FamilyMember>.allocateWholeServings(
     year: Int,
-    dayMeals: List<Meal> = emptyList()
-): List<MemberPortionPlan> {
+    dayMeals: List<Meal>
+): List<MemberWholePortions> {
     if (isEmpty()) return emptyList()
-    val standardDaily = standardDailyTargets(year)
-    val plannedDayCalories = dayMeals.sumOf { it.calories }.takeIf { dayMeals.size >= 3 && it >= 900 }
-    val referenceCalories = (plannedDayCalories ?: standardDaily?.calories)?.toDouble()?.takeIf { it > 0.0 }
-
-    val rawMultipliers = map { member ->
-        val t = member.nutritionTargets(year)
-        val mult = if (t != null && referenceCalories != null) {
-            (t.calories.toDouble() / referenceCalories).coerceIn(0.45, 2.4)
-        } else 1.0
-        Triple(member, t, mult)
-    }
-
-    val totalUnits = rawMultipliers.sumOf { it.third }.takeIf { it > 0.0 } ?: size.toDouble()
-    val roundedShares = rawMultipliers.map { ((it.third / totalUnits) * 100.0).roundToInt() }.toMutableList()
-    val diff = 100 - roundedShares.sum()
-    if (diff != 0 && roundedShares.isNotEmpty()) {
-        val largestIdx = rawMultipliers.indices.maxByOrNull { rawMultipliers[it].third } ?: 0
-        roundedShares[largestIdx] = (roundedShares[largestIdx] + diff).coerceAtLeast(1)
-    }
-
-    return rawMultipliers.mapIndexed { idx, (member, targets, mult) ->
-        MemberPortionPlan(
-            member = member,
-            targets = targets,
-            multiplier = mult,
-            batchSharePercent = roundedShares[idx]
-        )
+    val fullDay = dayMeals.size >= 3 && dayMeals.sumOf { it.calories } >= 700
+    return map { member ->
+        val targets = member.nutritionTargets(year)
+        val counts = dayMeals.associate { it.id to 1 }.toMutableMap()
+        if (fullDay && targets != null) {
+            var currentCalories = dayMeals.sumOf { it.calories }
+            repeat(4) {
+                val currentError = abs(targets.calories - currentCalories)
+                val bestExtra = dayMeals
+                    .filter { it.calories > 0 && (counts[it.id] ?: 1) < 3 }
+                    .minByOrNull { candidate -> abs(targets.calories - (currentCalories + candidate.calories)) }
+                if (bestExtra != null) {
+                    val newError = abs(targets.calories - (currentCalories + bestExtra.calories))
+                    if (newError < currentError) {
+                        counts[bestExtra.id] = (counts[bestExtra.id] ?: 1) + 1
+                        currentCalories += bestExtra.calories
+                    } else return@repeat
+                }
+            }
+        }
+        MemberWholePortions(member, targets, counts)
     }
 }
 
-internal fun List<FamilyMember>.householdFocusPriorities(year: Int): List<String> {
-    val adults = filter { it.isAdult(year) }
-    val losingWeight = adults.any { it.useTargets && it.goal == WeightGoal.Lose && it.canSetLossGoal(year) }
-    val gainingWeight = adults.any { it.useTargets && it.goal == WeightGoal.Gain }
-    val activeMembers = adults.any { it.activity == ActivityLevel.Active || it.activity == ActivityLevel.VeryActive }
-    val premenopausalFemale = adults.any { it.sex == NutritionSex.Female && (year - it.birthYear) in 20..52 }
-    val olderAdult = adults.any { (year - it.birthYear) >= 55 }
-    val youngerMembers = any { !it.isAdult(year) }
+/**
+ * Adjusts each day's planned Meal.servingOverride so the batch cooked & shopped equals the exact sum
+ * of whole servings allocated across all family members (e.g. 2 servings for Dinner, 3 for Snack).
+ */
+internal fun List<Meal>.withWholeFamilyBatchServings(
+    members: List<FamilyMember>,
+    year: Int
+): List<Meal> {
+    if (members.isEmpty() || isEmpty()) return this
+    val overridesByMealId = mutableMapOf<String, Int?>()
+    groupBy { it.date }.values.forEach { dayMeals ->
+        val allocations = members.allocateWholeServings(year, dayMeals)
+        dayMeals.forEach { meal ->
+            val totalWhole = allocations.sumOf { it.servingsFor(meal) }.coerceIn(1, 12)
+            overridesByMealId[meal.id] = totalWhole.takeIf { it != meal.servings }
+        }
+    }
+    return map { meal ->
+        if (meal.id in overridesByMealId) meal.copy(servingOverride = overridesByMealId[meal.id]) else meal
+    }
+}
 
-    return buildList {
-        if (losingWeight) {
-            add("Calorie-deficit lean-mass & satiety protection: hit 100% of daily protein and high fiber (26–35g+) within the calorie budget using high-volume vegetables, legumes/lentils, Greek yogurt/cottage cheese, eggs, tofu/tempeh, or lean poultry.")
-        }
-        if (gainingWeight) {
-            add("Healthy energy density: include extra virgin olive oil, nuts/nut butters, seeds, avocado, and whole grains to support lean mass.")
-        }
-        // Fish and mushrooms are always excluded in Savor, so proactively cover their signature nutrients!
-        add("Fish-free & mushroom-free nutrient coverage: include plant Omega-3 ALA sources (walnuts, chia, ground flax, hemp seeds) plus Vitamin D, Calcium & B12 sources (Greek yogurt, kefir, eggs, fortified dairy/plant milk, cheese) across the week.")
-        if (premenopausalFemale || activeMembers) {
-            add("Iron, Folate & Magnesium support: pair iron-rich legumes, lentils, pumpkin seeds, and dark leafy greens with Vitamin C foods (bell peppers, citrus, tomatoes, berries) to maximize non-heme iron absorption.")
-        }
-        if (olderAdult) {
-            add("Bone & cardiovascular support: emphasize calcium, potassium-rich produce/beans, extra virgin olive oil polyphenols, and evenly distributed protein across all 3 main meals.")
-        }
-        if (youngerMembers) {
-            add("Family-friendly shared dishes: keep flavors approachable for younger household members with customizable toppings/spices and apply no weight-loss restrictions to children/teens.")
-        }
+internal fun mealPortionSummaryLine(
+    members: List<FamilyMember>,
+    meal: Meal,
+    dayMeals: List<Meal>,
+    year: Int
+): String {
+    if (members.isEmpty()) return ""
+    val allocations = members.allocateWholeServings(year, dayMeals.ifEmpty { listOf(meal) })
+    val allOne = allocations.all { it.servingsFor(meal) == 1 }
+    return if (allOne) {
+        if (allocations.size == 1) "${allocations.single().member.name}: 1 serving"
+        else "1 serving each"
+    } else {
+        allocations.joinToString(" · ") { "${it.member.name} ${it.servingsFor(meal)}" }
     }
 }
 
 internal fun List<FamilyMember>.planningTargets(year: Int): String {
     if (isEmpty()) {
-        return """
-            Nutrient & Portion Guidelines:
-            - Aim for balanced daily whole-food nutrition (~1,800–2,000 kcal unless meal preferences specify another cap, ≥90g protein, ≥28g fiber, complex carbs, and healthy unsaturated fats from extra virgin olive oil, nuts, and seeds).
-            - Cover essential micronutrients without fish or mushrooms: plant Omega-3s (walnuts, chia, flax), iron + Vitamin C pairings (legumes/greens + peppers/citrus/tomatoes), calcium/B12/Vitamin D (yogurt, eggs, dairy/fortified foods), potassium, and magnesium.
-            - Provide a concrete 1× standard serving measurement in "servingSize" for every meal (e.g., "1.5 cups lentil stew + 1 slice whole-grain bread").
-        """.trimIndent()
+        return "Target balanced daily whole-food nutrition (~1,800 kcal unless preferences say otherwise, ≥90g protein, ≥26g fiber) plus plant Omega-3s (walnuts/chia/flax), iron + vitamin C, and calcium/B12. Keep 'servingSize' a short whole unit (e.g. '1 bowl', '2 pitas')."
     }
-
-    val standard = standardDailyTargets(year)
-    val portions = calculatePortionPlans(year)
-    val youngerCount = count { !it.isAdult(year) }
-    val priorities = householdFocusPriorities(year)
+    val base = baseOneServingDailyTargets(year)
+    val adults = filter { it.isAdult(year) }
+    val hasFemale = adults.any { it.sex == NutritionSex.Female && (year - it.birthYear) in 20..52 }
+    val losing = adults.any { it.useTargets && it.goal == WeightGoal.Lose && it.canSetLossGoal(year) }
+    val maxTarget = adults.mapNotNull { it.nutritionTargets(year)?.calories }.maxOrNull()
 
     return buildString {
-        appendLine("HOUSEHOLD NUTRIENT & PORTION SPECIFICATION ($size family members):")
-        if (youngerCount > 0) {
-            appendLine("- Include age-appropriate shared meals for $youngerCount younger household member(s) and apply no weight-change deficits to them.")
+        appendLine("FAMILY NUTRIENT & WHOLE-PORTION PLAN ($size members):")
+        if (base != null) {
+            val extraGap = ((maxTarget ?: base.calories) - base.calories).coerceAtLeast(0)
+            val snackKcal = if (extraGap in 100..260) extraGap.coerceIn(140, 220) else (base.calories * 0.11).roundToInt()
+            val rem = base.calories - snackKcal
+            val bKcal = (rem * 0.27).roundToInt()
+            val lKcal = (rem * 0.35).roundToInt()
+            val dKcal = rem - bKcal - lKcal
+            appendLine("- 1 WHOLE SERVING DAILY TARGET (base person eats 1 whole serving of Breakfast, Lunch, Dinner, and Snack):")
+            appendLine("  * Daily total for 1 serving each: ≈${base.calories} kcal (${base.calories - 50}–${base.calories + 50} kcal), ≥${base.protein}g protein, ≥${base.fiber}g fiber, ≈${base.carbs}g carbs, ≈${base.fat}g fat.")
+            appendLine("  * Per-slot 1-serving targets: Breakfast ≈$bKcal kcal | Lunch ≈$lKcal kcal | Dinner ≈$dKcal kcal | Snack ≈$snackKcal kcal (protein- & fiber-rich snack so anyone needing +$extraGap kcal can simply eat 2 whole snacks!).")
         }
-        if (standard != null) {
-            val minKcal = (standard.calories - 65).coerceAtLeast(1100)
-            val maxKcal = standard.calories + 65
-            appendLine("- Per-Member Daily Targets & Portion Split from 1 Shared Menu (anonymous):")
-            portions.forEachIndexed { idx, plan ->
-                val t = plan.targets
-                if (t != null) {
-                    appendLine("  * Member ${idx + 1} (${plan.member.sex.label}, ${plan.member.goal.label}): target ≈${t.calories} kcal, ≥${t.protein}g protein, ≈${t.carbs}g carbs, ≈${t.fat}g fat, ≥${t.fiber}g fiber -> plates ${plan.multiplierLabel} standard serving (${plan.batchSharePercent}% of cooked batch)")
-                } else {
-                    appendLine("  * Member ${idx + 1} (General growth/maintenance): plates 1× standard serving (${plan.batchSharePercent}% of cooked batch)")
-                }
-            }
-            appendLine()
-            appendLine("- REQUIRED DAILY TOTALS FOR 1.0× STANDARD SERVING (Breakfast + Lunch + Dinner + Snack combined each day):")
-            appendLine("  * Daily Calories: ≈${standard.calories} kcal (keep every day within $minKcal–$maxKcal kcal so each member's portion multiplier hits their exact calorie deficit/goal!)")
-            appendLine("  * Daily Protein: ≥${standard.protein} g (CRITICAL: meet or exceed ${standard.protein}g protein every single day — do not under-deliver protein!)")
-            appendLine("  * Daily Fiber: ≥${standard.fiber} g (aim for ${standard.fiber}–36g from beans, lentils, chickpeas, vegetables, whole grains, berries, seeds)")
-            appendLine("  * Daily Carbs: ≈${standard.carbs} g (whole grains, legumes, fruit, vegetables) | Daily Fat: ≈${standard.fat} g (extra virgin olive oil, nuts, seeds, avocado, yogurt/eggs)")
-            appendLine()
-            val bKcal = (standard.calories * 0.24).roundToInt()
-            val lKcal = (standard.calories * 0.31).roundToInt()
-            val dKcal = (standard.calories * 0.33).roundToInt()
-            val sKcal = standard.calories - bKcal - lKcal - dKcal
-            val bProt = (standard.protein * 0.24).roundToInt()
-            val lProt = (standard.protein * 0.31).roundToInt()
-            val dProt = (standard.protein * 0.33).roundToInt()
-            val sProt = (standard.protein - bProt - lProt - dProt).coerceAtLeast(10)
-            appendLine("- TARGET PER-MEAL-SLOT BUDGET (for 1.0× standard serving):")
-            appendLine("  * Breakfast (~24%): ≈$bKcal kcal, ≥${bProt}g protein, ≥6g fiber")
-            appendLine("  * Lunch (~31%): ≈$lKcal kcal, ≥${lProt}g protein, ≥8g fiber")
-            appendLine("  * Dinner (~33%): ≈$dKcal kcal, ≥${dProt}g protein, ≥8g fiber")
-            appendLine("  * Snack (~12%): ≈$sKcal kcal, ≥${sProt}g protein, ≥4g fiber (make snacks protein- & fiber-rich, e.g. Greek yogurt/cottage cheese + fruit/nuts, edamame, roasted chickpeas, hummus + veggies)")
-        }
-        if (priorities.isNotEmpty()) {
-            appendLine()
-            appendLine("- ESSENTIAL MICRONUTRIENT & WHOLE-FOOD PRIORITIES:")
-            priorities.forEach { appendLine("  * $it") }
-        }
-        appendLine()
-        append("- PORTIONING DESIGN: Make every meal easy to portion differentially on the plate (e.g., clearly measurable protein + grain/legume + vegetables + dressing/topping) and write a specific, measurable 1.0× standard portion in \"servingSize\" (such as \"5 oz herb chicken, 3/4 cup farro, 1 cup cucumber-tomato salad & 2 tbsp tzatziki\" or \"1.5 cups lentil soup + 1 slice whole-grain bread\"). Report \"nutrition\" per 1.0× standard serving, while scaling \"ingredients\" for the full household batch.")
+        append("- Micronutrient focus (no fish/mushrooms): ")
+        if (losing) append("high protein & high-volume veggies/legumes for lean mass & satiety; ")
+        if (hasFemale) append("iron-rich beans/lentils/greens paired with vitamin C; ")
+        appendLine("plant Omega-3s (walnuts, chia, flax) + calcium/vitamin D/B12 (Greek yogurt, eggs, dairy).")
+        append("- Keep portions WHOLE and simple: write 'servingSize' as a short, natural whole unit for 1 serving (e.g. '1 bowl (1½ cups)', '2 tacos', '1 pita + 1 cup soup', '1 cup yogurt + 2 tbsp walnuts'). Keep 'summary' under 10 words.")
     }.trim()
 }

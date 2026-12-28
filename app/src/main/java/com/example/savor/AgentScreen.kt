@@ -122,27 +122,20 @@ internal fun AgentScreen(
         if (messages.isEmpty()) {
             Column(
                 Modifier.weight(1f).fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text("Savor Agent", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = AgentInk)
+                Text("Savor Agent", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = AgentInk)
                 Text(
-                    "Manage your entire app from one place — search or bulk-edit your ${recipes.size} recipes, organize books & notes, build meal plans, update your shopping list, log food, or adjust calorie targets. Switch tabs anytime without losing your chat.",
+                    "Ask anything or tap + to attach books, recipes, plans, or photos.",
                     color = AgentMuted,
                     fontSize = 13.sp
                 )
-                FilledTonalButton(onClick = { showAttachDialog = true }, enabled = !busy) {
-                    Icon(Icons.Default.AddLink, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Attach books, recipes, plans, or photos")
-                }
-                Text("Try asking:", color = AgentMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf(
-                        "Plan this week from my cookbook",
-                        "Organize uncategorized recipes",
-                        "Check our daily calorie targets",
-                        "Rebuild shopping list for this week",
-                        "Log what I ate today"
+                        "Plan this week",
+                        "Organize recipes",
+                        "Rebuild shopping list",
+                        "Log food"
                     ).forEach { suggestion ->
                         SuggestionChip(
                             onClick = { onDraftChange(suggestion) },
