@@ -1,33 +1,237 @@
 package com.example.savor
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import java.time.LocalDate
-import java.text.NumberFormat
 import java.util.UUID
+import kotlin.math.roundToInt
+
+private val PortionOlive = Color(0xFFA8C88E)
+private val PortionTerracotta = Color(0xFFE39A77)
+private val PortionInk = Color(0xFFE8EBE2)
+private val PortionPanel = Color(0xFF1D231A)
+private val PortionPanelRaised = Color(0xFF2A3326)
+private val PortionMuted = Color(0xFFB4BCAE)
 
 @Composable
-internal fun FamilyPortions(members: List<FamilyMember>, plannedCalories: Int) {
+internal fun DailyNutritionAndPortionsCard(
+    members: List<FamilyMember>,
+    dayMeals: List<Meal>
+) {
+    if (dayMeals.isEmpty()) return
     val year = LocalDate.now().year
-    val format = NumberFormat.getNumberInstance().apply { maximumFractionDigits = 1 }
-    val portions = members.mapNotNull { member ->
-        val target = member.nutritionTargets(year) ?: return@mapNotNull null
-        val ratio = target.calories.toDouble() / plannedCalories
-        if (ratio in 0.5..1.5) "${member.name} · ≈${format.format(ratio)}× standard portions" else null
+    var expanded by remember { mutableStateOf(true) }
+
+    val stdCalories = dayMeals.sumOf { it.calories }
+    val stdProtein = dayMeals.sumOf { it.protein }
+    val stdCarbs = dayMeals.sumOf { it.carbs }
+    val stdFat = dayMeals.sumOf { it.fat }
+    val stdFiber = dayMeals.sumOf { it.fiber }
+
+    val standardTarget = remember(members, year) { members.standardDailyTargets(year) }
+    val portionPlans = remember(members, year, dayMeals) {
+        members.calculatePortionPlans(year, dayMeals)
     }
-    if (portions.isEmpty()) return
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text("Family portions for this day", fontWeight = FontWeight.SemiBold)
-        portions.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
+
+    Surface(
+        color = PortionPanel,
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth().clickable { expanded = !expanded }
+    ) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        if (members.isNotEmpty()) "Daily Nutrients & Family Portions" else "Daily Planned Nutrition",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = PortionOlive
+                    )
+                    val targetSub = if (standardTarget != null) {
+                        "1× base: ≈$stdCalories / ${standardTarget.calories} kcal · ${stdProtein}/${standardTarget.protein}g P · ${stdFiber}/${standardTarget.fiber}g fiber"
+                    } else {
+                        "1× serving total: ≈$stdCalories kcal · ${stdProtein}g P · ${stdCarbs}g C · ${stdFat}g F · ${stdFiber}g fiber"
+                    }
+                    Text(targetSub, fontSize = 12.sp, color = PortionMuted)
+                }
+                Icon(
+                    if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = if (expanded) "Collapse" else "Expand",
+                    tint = PortionMuted
+                )
+            }
+
+            if (expanded) {
+                // Macro summary pills for 1x standard serving
+                Surface(color = PortionPanelRaised, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        NutrientPill("Calories", "≈$stdCalories", standardTarget?.calories?.let { "/ $it" }, "kcal")
+                        NutrientPill("Protein", "${stdProtein}g", standardTarget?.protein?.let { "/ ${it}g" }, proteinColor(stdProtein, standardTarget?.protein))
+                        NutrientPill("Carbs", "${stdCarbs}g", standardTarget?.carbs?.let { "/ ${it}g" })
+                        NutrientPill("Fat", "${stdFat}g", standardTarget?.fat?.let { "/ ${it}g" })
+                        NutrientPill("Fiber", "${stdFiber}g", standardTarget?.fiber?.let { "/ ${it}g" }, proteinColor(stdFiber, standardTarget?.fiber))
+                    }
+                }
+
+                if (portionPlans.isNotEmpty()) {
+                    val totalUnits = portionPlans.sumOf { it.multiplier }
+                    Text(
+                        "Per-person daily portions (${dayMeals.size} meal${if (dayMeals.size == 1) "" else "s"} · ${formatMultiplier(totalUnits)}× total standard servings):",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = PortionMuted
+                    )
+                    portionPlans.forEach { plan ->
+                        val personTotals = plan.dayMacros(dayMeals)
+                        val t = plan.targets
+                        Surface(
+                            color = PortionPanelRaised,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        plan.member.name,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 14.sp,
+                                        color = PortionInk,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        "${plan.multiplierLabel} portion · ${plan.batchSharePercent}% of batch",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = PortionOlive
+                                    )
+                                }
+                                val macroLine = if (t != null && dayMeals.size >= 3) {
+                                    "Gets ≈${personTotals.calories}/${t.calories} kcal · ${personTotals.protein}/${t.protein}g P · ${personTotals.carbs}/${t.carbs}g C · ${personTotals.fat}/${t.fat}g F · ${personTotals.fiber}/${t.fiber}g fiber"
+                                } else if (t != null) {
+                                    "So far: ≈${personTotals.calories} kcal, ${personTotals.protein}g P, ${personTotals.fiber}g fiber (daily goal: ≈${t.calories} kcal, ${t.protein}g P)"
+                                } else {
+                                    "Gets ≈${personTotals.calories} kcal · ${personTotals.protein}g P · ${personTotals.carbs}g C · ${personTotals.fat}g F · ${personTotals.fiber}g fiber"
+                                }
+                                Text(macroLine, fontSize = 11.sp, color = PortionMuted)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NutrientPill(
+    label: String,
+    value: String,
+    targetSuffix: String? = null,
+    subOrTint: Any? = null
+) {
+    val valueColor = (subOrTint as? Color) ?: PortionInk
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(label, fontSize = 10.sp, color = PortionMuted)
+        Text(value, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = valueColor)
+        if (targetSuffix != null) {
+            Text(targetSuffix, fontSize = 10.sp, color = PortionMuted)
+        } else if (subOrTint is String) {
+            Text(subOrTint, fontSize = 10.sp, color = PortionMuted)
+        }
+    }
+}
+
+private fun proteinColor(actual: Int, target: Int?): Color {
+    if (target == null || target <= 0) return PortionInk
+    return when {
+        actual >= (target * 0.92).roundToInt() -> PortionOlive
+        actual < (target * 0.75).roundToInt() -> PortionTerracotta
+        else -> PortionInk
+    }
+}
+
+@Composable
+internal fun MealFamilyPortionsBox(
+    members: List<FamilyMember>,
+    meal: Meal,
+    dayMeals: List<Meal> = emptyList()
+) {
+    if (members.isEmpty() && meal.servingSize.isBlank()) return
+    val year = LocalDate.now().year
+    val portionPlans = remember(members, year, dayMeals) {
+        members.calculatePortionPlans(year, dayMeals)
+    }
+
+    Surface(
+        color = PortionPanelRaised,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(Modifier.padding(11.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (meal.servingSize.isNotBlank()) {
+                Text(
+                    "1× standard portion: ${meal.servingSize}",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = PortionOlive
+                )
+            }
+            if (portionPlans.isNotEmpty()) {
+                Text(
+                    "Portions per family member:",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = PortionMuted
+                )
+                portionPlans.forEach { plan ->
+                    val macros = plan.mealMacros(meal)
+                    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "${plan.member.name} (${plan.multiplierLabel} · ${plan.batchSharePercent}%)",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = PortionInk,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (meal.calories > 0) {
+                                Text(
+                                    "≈${macros.calories} kcal · ${macros.protein}g P · ${macros.fiber}g fib",
+                                    fontSize = 11.sp,
+                                    color = PortionOlive
+                                )
+                            }
+                        }
+                        if (meal.servingSize.isNotBlank()) {
+                            Text(
+                                plan.mealPortionDetail(meal),
+                                fontSize = 12.sp,
+                                color = PortionMuted
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -37,14 +241,20 @@ internal fun FamilyGoalsSection(members: List<FamilyMember>, onChange: (List<Fam
     var adding by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<FamilyMember?>(null) }
     var removing by remember { mutableStateOf<FamilyMember?>(null) }
+    val portionPreview = remember(members, year) { members.calculatePortionPlans(year) }
+
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("Family goals", fontWeight = FontWeight.SemiBold)
         Text("Use one meal plan with different portions for each person.", style = MaterialTheme.typography.bodySmall)
-        members.forEach { member ->
+        portionPreview.forEach { plan ->
+            val member = plan.member
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text(member.name, fontWeight = FontWeight.Medium)
-                    Text(member.nutritionTargets(year)?.label() ?: "General meal planning", style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        "${member.name} · ${plan.multiplierLabel} portion (${plan.batchSharePercent}% of batch)",
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(plan.targets?.label() ?: "General meal planning", style = MaterialTheme.typography.bodySmall)
                 }
                 TextButton(onClick = { editing = member }) { Text("Edit") }
             }

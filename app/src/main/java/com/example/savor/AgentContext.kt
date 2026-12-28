@@ -284,6 +284,8 @@ internal fun buildAgentAttachmentContext(
 
         // 4. Attached Meal Plan Ranges & Specific Planned Meals
         val planRanges = nonPhoto.filterIsInstance<AgentAttachment.PlanRange>()
+        val household = bridge.currentFamilyMembers()
+        val curYear = LocalDate.now().year
         for (pr in planRanges) {
             val rangeMeals = plan.filter { it.date >= pr.startDate && it.date <= pr.endDate }
                 .sortedWith(compareBy({ it.date }, { it.type }))
@@ -293,8 +295,18 @@ internal fun buildAgentAttachmentContext(
             } else {
                 rangeMeals.groupBy { it.date }.forEach { (date, dayMeals) ->
                     val dayKcal = dayMeals.sumOf { it.calories }
-                    val summary = dayMeals.joinToString(" | ") { m -> "${m.type}: \"${m.title}\" (${m.calories} kcal, ${m.servingCount} srv${m.recipeId?.let { ", recipe_id=$it" }.orEmpty()})" }
-                    appendLine("  $date (≈$dayKcal kcal): $summary")
+                    val dayProt = dayMeals.sumOf { it.protein }
+                    val dayFib = dayMeals.sumOf { it.fiber }
+                    val portions = household.calculatePortionPlans(curYear, dayMeals)
+                    val portionLine = if (portions.isEmpty()) "" else " | Portions: " + portions.joinToString(", ") { p ->
+                        val dm = p.dayMacros(dayMeals)
+                        "${p.member.name} ${p.multiplierLabel} (${p.batchSharePercent}% -> ≈${dm.calories} kcal, ${dm.protein}g P)"
+                    }
+                    val summary = dayMeals.joinToString(" | ") { m ->
+                        val sz = m.servingSize.takeIf(String::isNotBlank)?.let { ", 1x=$it" }.orEmpty()
+                        "${m.type}: \"${m.title}\" (${m.calories} kcal, ${m.protein}g P, ${m.fiber}g fib$sz${m.recipeId?.let { ", recipe_id=$it" }.orEmpty()})"
+                    }
+                    appendLine("  $date (1x base: ≈$dayKcal kcal, ${dayProt}g P, ${dayFib}g fib$portionLine): $summary")
                 }
             }
         }
@@ -303,7 +315,15 @@ internal fun buildAgentAttachmentContext(
         if (mealAtts.isNotEmpty()) {
             val byId = plan.associateBy { it.id }
             mealAtts.mapNotNull { byId[it.mealId] }.forEach { m ->
-                appendLine("- Attached Planned Meal [meal_id=${m.id}]: ${m.date} ${m.type} — \"${m.title}\" (${m.servingCount} srv, ${m.calories} kcal, ${m.protein}g P, ${m.carbs}g C, ${m.fat}g F)")
+                val dayList = plan.filter { it.date == m.date }
+                val portions = household.calculatePortionPlans(curYear, dayList)
+                appendLine("- Attached Planned Meal [meal_id=${m.id}]: ${m.date} ${m.type} — \"${m.title}\" (batch=${m.servingCount} srv, 1x=\"${m.servingSize.ifBlank { "1 serving" }}\", ${m.calories} kcal, ${m.protein}g P, ${m.carbs}g C, ${m.fat}g F, ${m.fiber}g fib)")
+                if (portions.isNotEmpty()) {
+                    appendLine("  Member portions: " + portions.joinToString(" | ") { p ->
+                        val mm = p.mealMacros(m)
+                        "${p.member.name}: ${p.mealPortionDetail(m)} (≈${mm.calories} kcal, ${mm.protein}g P)"
+                    })
+                }
                 appendLine("  Ingredients: ${m.ingredients.joinToString(" | ").take(700)}")
             }
         }

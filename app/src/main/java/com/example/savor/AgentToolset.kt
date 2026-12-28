@@ -835,6 +835,73 @@ internal class AgentToolset(
     // 3. MEAL PLAN IMPLEMENTATIONS
     // =========================================================================
 
+    private fun buildPlanDaysSummary(meals: List<Meal>, household: List<FamilyMember>, includeMealPortions: Boolean): JSONObject {
+        val year = LocalDate.now().year
+        val byDay = meals.groupBy { it.date }.mapValues { (_, dayMeals) ->
+            val portions = household.calculatePortionPlans(year, dayMeals)
+            JSONObject()
+                .put("calories", dayMeals.sumOf { it.calories })
+                .put("protein", dayMeals.sumOf { it.protein })
+                .put("carbs", dayMeals.sumOf { it.carbs })
+                .put("fat", dayMeals.sumOf { it.fat })
+                .put("fiber", dayMeals.sumOf { it.fiber })
+                .apply {
+                    if (portions.isNotEmpty()) {
+                        put("family_portions", JSONArray(portions.map { p ->
+                            val totals = p.dayMacros(dayMeals)
+                            JSONObject()
+                                .put("name", p.member.name)
+                                .put("portion_multiplier", p.multiplierLabel)
+                                .put("batch_share_percent", p.batchSharePercent)
+                                .put("daily_intake", JSONObject()
+                                    .put("calories", totals.calories)
+                                    .put("protein", totals.protein)
+                                    .put("carbs", totals.carbs)
+                                    .put("fat", totals.fat)
+                                    .put("fiber", totals.fiber))
+                                .put("daily_target", p.targets?.let { t ->
+                                    JSONObject()
+                                        .put("calories", t.calories)
+                                        .put("protein", t.protein)
+                                        .put("carbs", t.carbs)
+                                        .put("fat", t.fat)
+                                        .put("fiber", t.fiber)
+                                } ?: JSONObject.NULL)
+                        }))
+                    }
+                }
+                .put("meals", JSONArray(dayMeals.map { m ->
+                    JSONObject()
+                        .put("id", m.id)
+                        .put("type", m.type)
+                        .put("title", m.title)
+                        .put("serving_size", m.servingSize)
+                        .put("summary", m.summary)
+                        .put("batch_servings", m.servingCount)
+                        .put("recipe_id", m.recipeId ?: JSONObject.NULL)
+                        .put("calories", m.calories)
+                        .put("protein", m.protein)
+                        .put("carbs", m.carbs)
+                        .put("fat", m.fat)
+                        .put("fiber", m.fiber)
+                        .apply {
+                            if (includeMealPortions && portions.isNotEmpty()) {
+                                put("member_portions", JSONArray(portions.map { p ->
+                                    val mm = p.mealMacros(m)
+                                    JSONObject()
+                                        .put("name", p.member.name)
+                                        .put("portion", p.mealPortionDetail(m))
+                                        .put("calories", mm.calories)
+                                        .put("protein", mm.protein)
+                                        .put("fiber", mm.fiber)
+                                }))
+                            }
+                        }
+                }))
+        }
+        return JSONObject(byDay)
+    }
+
     private fun getMealPlan(args: JSONObject): JSONObject {
         val defaultStart = bridge.currentVisibleWeekStart()
         val start = args.optString("start_date").takeIf(String::isNotBlank)
@@ -846,34 +913,18 @@ internal class AgentToolset(
         val meals = bridge.currentPlan()
             .filter { it.date >= startStr && it.date <= endStr }
             .sortedWith(compareBy({ it.date }, { validMealTypes.indexOf(it.type) }))
+        val household = bridge.currentFamilyMembers()
+        val standardTarget = household.standardDailyTargets(LocalDate.now().year)
 
-        val byDay = meals.groupBy { it.date }.mapValues { (_, dayMeals) ->
-            JSONObject()
-                .put("calories", dayMeals.sumOf { it.calories })
-                .put("protein", dayMeals.sumOf { it.protein })
-                .put("carbs", dayMeals.sumOf { it.carbs })
-                .put("fat", dayMeals.sumOf { it.fat })
-                .put("fiber", dayMeals.sumOf { it.fiber })
-                .put("meals", JSONArray(dayMeals.map { m ->
-                    JSONObject()
-                        .put("id", m.id)
-                        .put("type", m.type)
-                        .put("title", m.title)
-                        .put("summary", m.summary)
-                        .put("servings", m.servingCount)
-                        .put("recipe_id", m.recipeId ?: JSONObject.NULL)
-                        .put("calories", m.calories)
-                        .put("protein", m.protein)
-                        .put("carbs", m.carbs)
-                        .put("fat", m.fat)
-                        .put("fiber", m.fiber)
-                }))
-        }
         return JSONObject()
             .put("start_date", startStr)
             .put("end_date", endStr)
             .put("total_meals", meals.size)
-            .put("days", JSONObject(byDay))
+            .put("standard_1x_daily_target", standardTarget?.let { t ->
+                JSONObject().put("calories", t.calories).put("protein", t.protein)
+                    .put("carbs", t.carbs).put("fat", t.fat).put("fiber", t.fiber)
+            } ?: JSONObject.NULL)
+            .put("days", buildPlanDaysSummary(meals, household, includeMealPortions = true))
     }
 
     private suspend fun generateWeekPlan(args: JSONObject, changes: MutableList<String>): JSONObject {
@@ -883,6 +934,7 @@ internal class AgentToolset(
         val targetDates = (0..6).map { weekStart.plusDays(it.toLong()).toString() }.toSet()
         val extraRequest = args.optString("extra_request").trim().takeIf(String::isNotBlank)
         val household = bridge.currentFamilyMembers()
+        val year = LocalDate.now().year
         val servings = args.optInt("servings", 0).takeIf { it in 1..12 }
             ?: household.size.takeIf { it > 0 }
             ?: bridge.settings.servings
@@ -892,23 +944,61 @@ internal class AgentToolset(
             weekStart = weekStart,
             sharedRequest = extraRequest,
             recentPlan = currentPlan,
-            familyNutrition = household.planningTargets(LocalDate.now().year),
+            familyNutrition = household.planningTargets(year),
             servings = servings
         )
         val merged = currentPlan.filterNot { it.date in targetDates } + generated
         bridge.updatePlan(merged, focusDate = weekStart.toString(), selectDates = targetDates)
-        val msg = "Generated 28 meals for the week of $weekStart."
+
+        val dayGroups = generated.groupBy { it.date }
+        val dayCount = dayGroups.size.coerceAtLeast(1)
+        val avgStd = JSONObject()
+            .put("calories", generated.sumOf { it.calories } / dayCount)
+            .put("protein", generated.sumOf { it.protein } / dayCount)
+            .put("carbs", generated.sumOf { it.carbs } / dayCount)
+            .put("fat", generated.sumOf { it.fat } / dayCount)
+            .put("fiber", generated.sumOf { it.fiber } / dayCount)
+
+        val memberSummaries = household.map { member ->
+            var sumKcal = 0; var sumP = 0; var sumC = 0; var sumF = 0; var sumFib = 0
+            var sumMult = 0.0; var sumShare = 0
+            dayGroups.values.forEach { dMeals ->
+                val planForMember = household.calculatePortionPlans(year, dMeals).first { it.member.id == member.id }
+                val dm = planForMember.dayMacros(dMeals)
+                sumKcal += dm.calories; sumP += dm.protein; sumC += dm.carbs; sumF += dm.fat; sumFib += dm.fiber
+                sumMult += planForMember.multiplier; sumShare += planForMember.batchSharePercent
+            }
+            val target = member.nutritionTargets(year)
+            JSONObject()
+                .put("name", member.name)
+                .put("avg_portion_multiplier", "${formatMultiplier(sumMult / dayCount)}×")
+                .put("avg_batch_share_percent", sumShare / dayCount)
+                .put("weekly_avg_daily_intake", JSONObject()
+                    .put("calories", sumKcal / dayCount).put("protein", sumP / dayCount)
+                    .put("carbs", sumC / dayCount).put("fat", sumF / dayCount).put("fiber", sumFib / dayCount))
+                .put("daily_target", target?.let { t ->
+                    JSONObject().put("calories", t.calories).put("protein", t.protein)
+                        .put("carbs", t.carbs).put("fat", t.fat).put("fiber", t.fiber)
+                } ?: JSONObject.NULL)
+        }
+
+        val msg = "Generated nutrient-balanced 7-day meal plan (28 meals) for the week of $weekStart."
         changes += msg
         return JSONObject()
             .put("week_start", weekStart.toString())
             .put("meals_generated", generated.size)
-            .put("sample_titles", JSONArray(generated.take(10).map { "${it.date} ${it.type}: ${it.title}" }))
+            .put("batch_servings_per_recipe", servings)
+            .put("weekly_avg_1x_standard_serving", avgStd)
+            .put("family_member_portion_and_nutrient_summary", JSONArray(memberSummaries))
+            .put("days", buildPlanDaysSummary(generated, household, includeMealPortions = false))
     }
 
     private suspend fun bulkUpdateMealPlan(args: JSONObject, changes: MutableList<String>): JSONObject {
         val byId = bridge.currentPlan().associateBy { it.id }.toMutableMap()
         val recipesById = bridge.database.all().associateBy { it.id }
-        val defaultServings = bridge.currentFamilyMembers().size.takeIf { it > 0 } ?: bridge.settings.servings
+        val household = bridge.currentFamilyMembers()
+        val defaultServings = household.size.takeIf { it > 0 } ?: bridge.settings.servings
+        val familyNutSpec = household.planningTargets(LocalDate.now().year)
         var changedSlots = 0
         var savedRecipesCount = 0
         val errors = mutableListOf<String>()
@@ -975,7 +1065,9 @@ internal class AgentToolset(
             } else {
                 val srv = item.optInt("servings", defaultServings).coerceIn(1, 12)
                 val id = "$date-$type"
-                byId[id] = recipe.asMeal(id, date, type, srv)
+                val meal = recipe.asMeal(id, date, type, srv)
+                val customPortion = item.optString("serving_size").trim()
+                byId[id] = if (customPortion.isNotBlank()) meal.copy(servingSize = customPortion) else meal
                 changedSlots++
             }
         }
@@ -985,6 +1077,7 @@ internal class AgentToolset(
             val date = item.optString("date").trim()
             val type = normalizeType(item.optString("type"))
             val title = item.optString("title").trim()
+            val servingSize = item.optString("serving_size").trim()
             val summary = item.optString("summary").trim()
             val ingredients = item.optJSONArray("ingredients").toStrings()
             val steps = item.optJSONArray("steps").toStrings()
@@ -1009,7 +1102,8 @@ internal class AgentToolset(
                     fat = item.optInt("fat", 0).coerceAtLeast(0),
                     fiber = item.optInt("fiber", 0).coerceAtLeast(0),
                     servings = srv,
-                    estimatedNutrition = nutritionFields
+                    estimatedNutrition = nutritionFields,
+                    servingSize = servingSize.ifBlank { if (srv > 1) "1/$srv of batch" else "1 serving" }
                 )
                 changedSlots++
             }
@@ -1022,7 +1116,7 @@ internal class AgentToolset(
             if (type != null && runCatching { LocalDate.parse(date) }.isSuccess) {
                 val id = "$date-$type"
                 val seed = byId[id] ?: Meal(id, date, type, "Previous meal", "", emptyList(), emptyList(), 0, 0, 0, 0, 0, servings = defaultServings)
-                runCatching { client.replaceMeal(seed) }
+                runCatching { client.replaceMeal(seed, familyNutrition = familyNutSpec) }
                     .onSuccess { replaced ->
                         byId[id] = replaced
                         changedSlots++
@@ -1031,7 +1125,7 @@ internal class AgentToolset(
             }
         }
 
-        // 7. Update servings or notes on existing slots
+        // 7. Update servings, serving_size, or notes on existing slots
         args.optJSONArray("update_slots").objects().forEach { item ->
             val date = item.optString("date").trim()
             val type = normalizeType(item.optString("type"))
@@ -1042,7 +1136,8 @@ internal class AgentToolset(
             } else {
                 val nextSrv = if (item.has("servings")) item.optInt("servings", existing.servingCount).coerceIn(1, 12) else existing.servingCount
                 val nextNotes = if (item.has("notes")) item.optString("notes", existing.notes) else existing.notes
-                byId[id] = existing.copy(servingOverride = nextSrv.takeIf { it != existing.servings }, notes = nextNotes)
+                val nextSize = if (item.has("serving_size")) item.optString("serving_size", existing.servingSize).trim() else existing.servingSize
+                byId[id] = existing.copy(servingOverride = nextSrv.takeIf { it != existing.servings }, notes = nextNotes, servingSize = nextSize)
                 changedSlots++
             }
         }
@@ -1775,7 +1870,7 @@ internal class AgentToolset(
         AgentToolDomain.MEAL_PLAN -> listOf(
             decl(
                 "get_meal_plan",
-                "Read planned meals and daily calorie/macro totals for a date range (YYYY-MM-DD).",
+                "Read planned meals, 1x standard serving sizes, daily macro totals, and per-family-member portion multipliers, batch shares, and nutrient coverage for a date range.",
                 """{
                     "type":"OBJECT",
                     "properties":{
@@ -1786,28 +1881,28 @@ internal class AgentToolset(
             ),
             decl(
                 "generate_week_plan",
-                "Generate a complete fresh 7-day (28-meal) plan starting on the week's Monday, avoiding recent weeks' dishes.",
+                "Generate a nutrient-focused 7-day (28-meal) plan tailored to all family members' calorie, protein, fiber, carb, fat, and micronutrient needs, complete with measurable per-person portions.",
                 """{
                     "type":"OBJECT",
                     "properties":{
                         "week_start":{"type":"STRING","description":"YYYY-MM-DD inside target week."},
-                        "extra_request":{"type":"STRING","description":"Optional specific themes, calorie targets, or ingredients for this week."},
+                        "extra_request":{"type":"STRING","description":"Optional specific themes, nutrient focuses, or ingredients for this week."},
                         "servings":{"type":"INTEGER"}
                     }
                 }"""
             ),
             decl(
                 "bulk_update_meal_plan",
-                "Bulk add, replace, regenerate, swap, copy, update servings/notes, clear slots/days, or save planned meals to Recipes. Valid types: Breakfast, Lunch, Dinner, Snack.",
+                "Bulk add, replace, regenerate, swap, copy, update servings/serving_size/notes, clear slots/days, or save planned meals to Recipes. Valid types: Breakfast, Lunch, Dinner, Snack.",
                 """{
                     "type":"OBJECT",
                     "properties":{
-                        "set_from_recipes":{"type":"ARRAY","items":{"type":"OBJECT","properties":{"date":{"type":"STRING"},"type":{"type":"STRING"},"recipe_id":{"type":"INTEGER"},"servings":{"type":"INTEGER"}},"required":["date","type","recipe_id"]}},
-                        "set_custom_meals":{"type":"ARRAY","items":{"type":"OBJECT","properties":{"date":{"type":"STRING"},"type":{"type":"STRING"},"title":{"type":"STRING"},"summary":{"type":"STRING"},"ingredients":{"type":"ARRAY","items":{"type":"STRING"}},"steps":{"type":"ARRAY","items":{"type":"STRING"}},"servings":{"type":"INTEGER"},"calories":{"type":"INTEGER"},"protein":{"type":"INTEGER"},"carbs":{"type":"INTEGER"},"fat":{"type":"INTEGER"},"fiber":{"type":"INTEGER"}},"required":["date","type","title","ingredients","steps"]}},
+                        "set_from_recipes":{"type":"ARRAY","items":{"type":"OBJECT","properties":{"date":{"type":"STRING"},"type":{"type":"STRING"},"recipe_id":{"type":"INTEGER"},"servings":{"type":"INTEGER"},"serving_size":{"type":"STRING"}},"required":["date","type","recipe_id"]}},
+                        "set_custom_meals":{"type":"ARRAY","items":{"type":"OBJECT","properties":{"date":{"type":"STRING"},"type":{"type":"STRING"},"title":{"type":"STRING"},"serving_size":{"type":"STRING"},"summary":{"type":"STRING"},"ingredients":{"type":"ARRAY","items":{"type":"STRING"}},"steps":{"type":"ARRAY","items":{"type":"STRING"}},"servings":{"type":"INTEGER"},"calories":{"type":"INTEGER"},"protein":{"type":"INTEGER"},"carbs":{"type":"INTEGER"},"fat":{"type":"INTEGER"},"fiber":{"type":"INTEGER"}},"required":["date","type","title","ingredients","steps"]}},
                         "regenerate_slots":{"type":"ARRAY","items":{"type":"OBJECT","properties":{"date":{"type":"STRING"},"type":{"type":"STRING"}},"required":["date","type"]}},
                         "swap_slots":{"type":"ARRAY","items":{"type":"OBJECT","properties":{"date_a":{"type":"STRING"},"type_a":{"type":"STRING"},"date_b":{"type":"STRING"},"type_b":{"type":"STRING"}},"required":["date_a","type_a","date_b","type_b"]}},
                         "copy_days":{"type":"ARRAY","items":{"type":"OBJECT","properties":{"from_date":{"type":"STRING"},"to_date":{"type":"STRING"}},"required":["from_date","to_date"]}},
-                        "update_slots":{"type":"ARRAY","items":{"type":"OBJECT","properties":{"date":{"type":"STRING"},"type":{"type":"STRING"},"meal_id":{"type":"STRING"},"servings":{"type":"INTEGER"},"notes":{"type":"STRING"}}}},
+                        "update_slots":{"type":"ARRAY","items":{"type":"OBJECT","properties":{"date":{"type":"STRING"},"type":{"type":"STRING"},"meal_id":{"type":"STRING"},"servings":{"type":"INTEGER"},"serving_size":{"type":"STRING"},"notes":{"type":"STRING"}}}},
                         "clear_slots":{"type":"ARRAY","items":{"type":"OBJECT","properties":{"date":{"type":"STRING"},"type":{"type":"STRING","description":"Breakfast|Lunch|Dinner|Snack, or ALL to clear entire day."}},"required":["date"]}},
                         "save_meals_to_recipes":{"type":"ARRAY","items":{"type":"OBJECT","properties":{"meal_id":{"type":"STRING"},"title":{"type":"STRING"},"book_id":{"type":"INTEGER"},"category":{"type":"STRING"}},"required":["meal_id"]}}
                     }

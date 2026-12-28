@@ -1169,7 +1169,13 @@ private fun SavorApp(
                     onExportBook = { showBookExportDialog = true }
                 )
                 "Cook" -> selectedMeal?.let { meal ->
-                    CookScreen(Modifier.padding(padding), meal, status,
+                    val mealDayList = remember(plan, meal.date) {
+                        if (meal.date.isBlank()) emptyList() else plan.filter { it.date == meal.date }
+                    }
+                    CookScreen(
+                        Modifier.padding(padding), meal, status,
+                        familyMembers = familyMembers,
+                        dayMeals = mealDayList,
                         onStartCooking = { lastCookingScreen = "Guide"; startGuide(meal, "Cook") },
                         onAddIngredient = { addMissingIngredient(meal, it) },
                         onMealChange = ::updateCookingMeal
@@ -1290,8 +1296,12 @@ private fun SavorApp(
                     } else Column {
                         TextButton(enabled = !busy, onClick = {
                             mealToReplace = null
+                            val household = familyMembers
                             runAi {
-                                val replacement = client.replaceMeal(meal)
+                                val replacement = client.replaceMeal(
+                                    meal,
+                                    familyNutrition = household.planningTargets(LocalDate.now().year)
+                                )
                                 if (plan.any { it == meal }) savePlan(plan.map { if (it.id == meal.id) replacement else it })
                             }
                         }) { Text("Generate another") }
@@ -1542,16 +1552,23 @@ private fun WeekScreen(
                     }
                 }
             }
+        } else {
+            item(key = "daily-nutrients-portions-$activeDate") {
+                DailyNutritionAndPortionsCard(familyMembers, dayMeals)
+            }
         }
         items(dayMeals, key = { it.id }) { meal ->
-            MealCard(meal, meal.id in expanded,
+            MealCard(
+                meal = meal,
+                expanded = meal.id in expanded,
+                familyMembers = familyMembers,
+                dayMeals = dayMeals,
                 onExpand = { onToggleExpanded(meal.id) },
-                onCook = { onCook(meal) }, onReplace = { onReplace(meal) }, onSaveRecipe = { onSaveRecipe(meal) }, busy = busy)
-        }
-        if (dayMeals.size == 4 && dayMeals.all { it.calories > 0 } && familyMembers.isNotEmpty()) {
-            item(key = "family-portions") {
-                FamilyPortions(familyMembers, dayMeals.sumOf { it.calories })
-            }
+                onCook = { onCook(meal) },
+                onReplace = { onReplace(meal) },
+                onSaveRecipe = { onSaveRecipe(meal) },
+                busy = busy
+            )
         }
         if (hasSharedContext) item(key = "shared-context") {
             Text("Shared text will guide this plan.", color = Muted, fontSize = 12.sp)
@@ -1594,26 +1611,62 @@ private fun DateSelector(dates: List<String>, selected: Set<String>, onChange: (
 }
 
 @Composable
-private fun MealCard(meal: Meal, expanded: Boolean, onExpand: () -> Unit, onCook: () -> Unit,
-                     onReplace: () -> Unit, onSaveRecipe: () -> Unit, busy: Boolean) {
+private fun MealCard(
+    meal: Meal,
+    expanded: Boolean,
+    familyMembers: List<FamilyMember>,
+    dayMeals: List<Meal>,
+    onExpand: () -> Unit,
+    onCook: () -> Unit,
+    onReplace: () -> Unit,
+    onSaveRecipe: () -> Unit,
+    busy: Boolean
+) {
     Surface(shape = RoundedCornerShape(16.dp), color = Panel, modifier = Modifier.fillMaxWidth().clickable(onClick = onExpand)) {
         Column {
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(meal.type.uppercase(), fontSize = 10.sp, color = Muted, fontWeight = FontWeight.Medium, letterSpacing = 0.8.sp)
-                    Text(meal.title, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Ink, maxLines = 1)
+                    Text(meal.title, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Ink, maxLines = if (expanded) 2 else 1)
+                    val quickMacros = meal.estimatedNutrition.nutritionSummary(
+                        meal.nutritionValues(),
+                        "calories" to "kcal",
+                        "protein" to "g P",
+                        "fiber" to "g fiber"
+                    )
+                    val quickSub = listOfNotNull(
+                        quickMacros.takeIf(String::isNotBlank),
+                        meal.servingSize.takeIf { !expanded && it.isNotBlank() }?.let { "1×: $it" }
+                    ).joinToString(" · ")
+                    if (quickSub.isNotBlank()) {
+                        Text(quickSub, fontSize = 12.sp, color = Muted, maxLines = 1)
+                    }
                 }
+                Icon(
+                    if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = if (expanded) "Collapse" else "Expand",
+                    tint = Muted
+                )
             }
             if (expanded) {
                 Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(meal.summary, color = Muted, fontSize = 13.sp)
-                    val nutrition = meal.estimatedNutrition.nutritionSummary(meal.nutritionValues(),
-                        "calories" to "kcal", "protein" to "g protein")
-                    if (nutrition.isNotEmpty()) {
-                        Text(nutrition, color = Muted, fontSize = 12.sp)
+                    if (meal.summary.isNotBlank()) {
+                        Text(meal.summary, color = Muted, fontSize = 13.sp)
                     }
+                    val fullNutrition = meal.estimatedNutrition.nutritionSummary(
+                        meal.nutritionValues(),
+                        "calories" to "kcal",
+                        "protein" to "g protein",
+                        "carbs" to "g carbs",
+                        "fat" to "g fat",
+                        "fiber" to "g fiber"
+                    )
+                    if (fullNutrition.isNotEmpty()) {
+                        Text("1× standard serving: $fullNutrition", color = Muted, fontSize = 12.sp)
+                    }
+                    MealFamilyPortionsBox(familyMembers, meal, dayMeals)
                     if (meal.ingredients.isNotEmpty()) {
-                        Text("${meal.ingredients.size} ingredients · ${meal.steps.size} steps", color = Muted, fontSize = 12.sp)
+                        Text("${meal.ingredients.size} ingredients (${meal.servingCount}-serving batch) · ${meal.steps.size} steps", color = Muted, fontSize = 12.sp)
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         if (meal.ingredients.isNotEmpty()) TextButton(onClick = onCook) { Text("Open") }
@@ -1629,9 +1682,16 @@ private fun MealCard(meal: Meal, expanded: Boolean, onExpand: () -> Unit, onCook
 }
 
 @Composable
-private fun CookScreen(modifier: Modifier, meal: Meal, status: String,
-                       onStartCooking: () -> Unit, onAddIngredient: (String) -> Unit,
-                       onMealChange: (Meal) -> Unit) {
+private fun CookScreen(
+    modifier: Modifier,
+    meal: Meal,
+    status: String,
+    familyMembers: List<FamilyMember> = emptyList(),
+    dayMeals: List<Meal> = emptyList(),
+    onStartCooking: () -> Unit,
+    onAddIngredient: (String) -> Unit,
+    onMealChange: (Meal) -> Unit
+) {
     Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Text(meal.title, fontSize = 27.sp, fontWeight = FontWeight.Bold, color = Ink)
         Text(meal.summary, color = Muted)
@@ -1643,7 +1703,7 @@ private fun CookScreen(modifier: Modifier, meal: Meal, status: String,
         }
         val servings = meal.servingCount
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Servings", modifier = Modifier.weight(1f), color = Muted)
+            Text("Batch servings", modifier = Modifier.weight(1f), color = Muted)
             IconButton(onClick = { onMealChange(meal.copy(servingOverride = servings - 1)) }, enabled = servings > 1) {
                 Icon(Icons.Default.Remove, "Fewer servings")
             }
@@ -1653,7 +1713,8 @@ private fun CookScreen(modifier: Modifier, meal: Meal, status: String,
             }
         }
         NutritionRow(meal)
-        SectionTitle("Ingredients")
+        MealFamilyPortionsBox(familyMembers, meal, dayMeals)
+        SectionTitle("Ingredients ($servings-serving batch)")
         meal.ingredients.forEachIndexed { index, text ->
             val amount = text.scaleIngredient(meal.servings, servings)
             CheckRow(amount, index in meal.checkedIngredients, onAdd = { onAddIngredient(amount) }) { checked ->

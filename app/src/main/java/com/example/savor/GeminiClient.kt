@@ -26,22 +26,25 @@ class GeminiClient(private val database: RecipeDatabase, private val settings: L
         val response = request(JSONObject().apply {
             put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", JSONArray().put(JSONObject().put("text", prompt)))))
             put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
-        }, maxOutputTokens = 14000)
+        }, maxOutputTokens = 16384)
         parsePlan(responseText(response), weekStart, servings)
     }
 
-    suspend fun replaceMeal(meal: Meal): Meal = withContext(Dispatchers.IO) {
+    suspend fun replaceMeal(meal: Meal, familyNutrition: String = ""): Meal = withContext(Dispatchers.IO) {
+        val familyBlock = familyNutrition.takeIf(String::isNotBlank)?.let { "\n$it\n" }.orEmpty()
         val prompt = """${systemInstruction()}
-Meal planning preferences: ${settings.stylePrompt}
-Create one different ${meal.type} for ${meal.date}, serving ${meal.servingCount} people.
-The previous meal was ${meal.title}. Do not use fish or mushrooms.
-Return only JSON: {"title":"","summary":"","ingredients":[""],"steps":[""],"nutrition":{"calories":0,"protein":0,"carbs":0,"fat":0,"fiber":0}}.
-Include complete ingredient quantities, cooking steps, and approximate nutrition per serving."""
+Meal planning preferences: ${settings.stylePrompt}$familyBlock
+Create one different, nutrient-dense ${meal.type} for ${meal.date}, cooking a batch of ${meal.servingCount} standard servings.
+The previous meal was "${meal.title}" (had ≈${meal.calories} kcal, ${meal.protein}g protein, ${meal.fiber}g fiber per 1× standard serving). Match the target nutrient budget for ${meal.type}.
+Do not use fish, seafood, or mushrooms.
+Return only JSON: {"title":"","servingSize":"specific 1x standard serving amount in cups/oz/pieces/tbsp","summary":"key nutrients & why it fits","ingredients":["batch amount for ${meal.servingCount} servings"],"steps":[""],"nutrition":{"calories":0,"protein":0,"carbs":0,"fat":0,"fiber":0}}.
+Write "ingredients" scaled for the full ${meal.servingCount}-serving batch, "servingSize" for 1.0× standard serving, and "nutrition" per 1.0× standard serving."""
         val body = JSONObject().put("contents", JSONArray().put(JSONObject().put("role", "user")
             .put("parts", JSONArray().put(JSONObject().put("text", prompt)))))
             .put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
         val item = JSONObject(responseText(request(body)))
         val title = item.optString("title").trim()
+        val servingSize = item.optString("servingSize").trim()
         val summary = item.optString("summary")
         val ingredients = item.optJSONArray("ingredients").toStrings()
         val steps = item.optJSONArray("steps").toStrings()
@@ -50,18 +53,21 @@ Include complete ingredient quantities, cooking steps, and approximate nutrition
             "Gemini returned an incomplete meal or included excluded foods. Please try again."
         }
         val nutrition = item.optJSONObject("nutrition").nutritionValues()
-        Meal(meal.id, meal.date, meal.type, title, summary, ingredients, steps,
+        Meal(
+            meal.id, meal.date, meal.type, title, summary, ingredients, steps,
             nutrition["calories"] ?: 0, nutrition["protein"] ?: 0, nutrition["carbs"] ?: 0,
             nutrition["fat"] ?: 0, nutrition["fiber"] ?: 0, servings = meal.servingCount,
-            estimatedNutrition = nutrition.keys)
+            estimatedNutrition = nutrition.keys,
+            servingSize = servingSize.ifBlank { if (meal.servingCount > 1) "1/${meal.servingCount} of batch" else "1 serving" }
+        )
     }
 
     /**
-     * Context-light, variety-aware week planner built to scale cleanly to 900+ recipe libraries:
+     * Nutrient-first, variety-aware week planner built to scale cleanly to 900+ recipe libraries:
      * 1) Excludes dishes already planned in surrounding weeks (-21 to +21 days) whenever fresh recipes exist.
-     * 2) Randomly samples & stratifies ~90 candidate saved recipes across chapters/categories each generation
-     *    (capping high-rated/favorite boosts so unrated scanned cookbook recipes aren't crowded out).
-     * 3) Formats candidates compactly (~2.7k tokens instead of 60k+ tokens) so Gemini actually reads the whole pool.
+     * 2) Samples ~90 candidate saved recipes across meal chapters while surfacing full per-serving macros
+     *    (calories, protein, carbs, fat, fiber) so Gemini can assemble daily combinations that hit each
+     *    family member's nutrient needs via personalized portion multipliers.
      */
     private fun mealPlanPrompt(
         weekStart: LocalDate,
@@ -91,14 +97,16 @@ Include complete ingredient quantities, cooking steps, and approximate nutrition
         )
 
         val formattedCandidates = if (candidatePool.isEmpty()) {
-            "(No saved recipes yet — create original whole-food Mediterranean recipes.)"
+            "(No saved recipes yet — create original nutrient-dense whole-food Mediterranean recipes.)"
         } else {
             candidatePool.joinToString("\n") { r ->
                 val cat = r.category.ifBlank { "General" }
                 val stars = if (r.rating > 0) ", ★${r.rating}" else if (r.isFavorite) ", ★Fav" else ""
-                val kcal = r.calories.takeIf { it > 0 }?.let { ", ≈$it kcal" }.orEmpty()
+                val macros = if (r.calories > 0) {
+                    ", ≈${r.calories} kcal, ${r.protein}g P, ${r.carbs}g C, ${r.fat}g F, ${r.fiber}g Fib"
+                } else ""
                 val keyIngs = r.ingredients.take(8).joinToString("; ") { it.take(45) }
-                "- [$cat$stars$kcal] ${r.title} — $keyIngs"
+                "- [$cat$stars$macros] ${r.title} — $keyIngs"
             }
         }
 
@@ -122,21 +130,22 @@ Include complete ingredient quantities, cooking steps, and approximate nutrition
 
         return """${systemInstruction()}
 Meal planning preferences: ${settings.stylePrompt}
-Serve $servings people per recipe. Strictly exclude all fish, seafood, and mushrooms.$sharedContext
+Batch cooking size: $servings standard servings per recipe. Strictly exclude all fish, seafood, and mushrooms.$sharedContext
 
-$antiRepeatBlock
 $familyNutrition
 
-Candidate Saved Recipes (${candidatePool.size} sampled from the user's ${eligibleRecipes.size}-recipe library):
+$antiRepeatBlock
+
+Candidate Saved Recipes (${candidatePool.size} sampled from the user's ${eligibleRecipes.size}-recipe library; macros shown per 1× recipe serving):
 $formattedCandidates
 
 Instructions:
-1. Build the 7-day menu primarily from the Candidate Saved Recipes above! When using a candidate saved recipe, keep its EXACT title so Savor links it to their cookbook, and write out clear, complete ingredient quantities (scaled for $servings servings) and cooking steps.
-2. Only create a simple complementary breakfast or snack if no candidate saved recipe fits that slot or daily calorie budget.
-3. Choose a cohesive subset of candidate recipes whose fresh produce, herbs, legumes/beans, and whole grains overlap across the week to minimize prep and waste.
-4. Ensure ZERO repetition of main dishes across the 7 days and do not repeat excluded recent weeks' meals.
+1. NUTRIENT TARGETS FIRST: Assemble each day's 4 meals (Breakfast, Lunch, Dinner, Snack) so that 1.0× standard serving meets the required daily Calories, Protein (≥100% of daily protein target!), Fiber (≥100% of daily fiber target!), balanced Carbs & healthy Fats, and micronutrient priorities specified above. If a candidate saved recipe is slightly light on protein or vegetables/fiber, pair it with a protein/fiber-rich side or adjust the standard serving size so the day hits every nutrient target!
+2. USE CANDIDATE SAVED RECIPES: Build the 7-day menu primarily from the Candidate Saved Recipes above. Keep the EXACT title when using a candidate saved recipe so Savor links it to their cookbook, and write complete ingredient quantities scaled for $servings standard servings plus clear cooking steps. Only create a complementary whole-food breakfast or high-protein/high-fiber snack when no candidate fits that slot's nutrient budget.
+3. CONCRETE PORTIONS ("servingSize"): For EVERY meal, set "servingSize" to a specific, kitchen-measurable 1.0× standard serving description using real units (cups, oz, grams, slices, pieces, tbsp — e.g. "5 oz herb chicken, 3/4 cup cooked farro, 1 cup cucumber-tomato salad & 2 tbsp tzatziki" or "1.5 cups lentil-spinach soup + 1 slice whole-grain bread"). Savor scales these exact measurements automatically to calculate each family member's personal portion!
+4. INGREDIENT OVERLAP & VARIETY: Overlap fresh produce, herbs, legumes/beans, yogurt, and whole grains across the week to minimize prep and food waste. Ensure ZERO repetition of main dishes across the 7 days and do not repeat excluded recent weeks' dishes.
 5. Create exactly 28 meals (one Breakfast, Lunch, Dinner, and Snack for every date: ${dates.joinToString()}).
-Return only valid JSON in this exact shape: {"meals":[{"date":"YYYY-MM-DD","type":"Breakfast|Lunch|Dinner|Snack","title":"...","summary":"...","ingredients":["..."],"steps":["..."],"nutrition":{"calories":0,"protein":0,"carbs":0,"fat":0,"fiber":0}}]}."""
+Return only valid JSON in this exact shape: {"meals":[{"date":"YYYY-MM-DD","type":"Breakfast|Lunch|Dinner|Snack","title":"...","servingSize":"...","summary":"brief highlight of key nutrients & prep overlap","ingredients":["..."],"steps":["..."],"nutrition":{"calories":0,"protein":0,"carbs":0,"fat":0,"fiber":0}}]}."""
     }
 
     private fun sampleBalancedRecipes(
@@ -147,26 +156,52 @@ Return only valid JSON in this exact shape: {"meals":[{"date":"YYYY-MM-DD","type
     ): List<Recipe> {
         if (fresh.isEmpty() && fallback.isEmpty()) return emptyList()
         val selected = linkedMapOf<Long, Recipe>()
+        val nonMealCategories = setOf("dessert", "desserts", "drink", "drinks", "beverage", "beverages", "sauce", "sauces", "sauces & basics", "condiments")
 
-        // Reserve at most 12 slots for fresh favorites / 4-5★ recipes so unrated scanned cookbook recipes shine.
-        fresh.filter { it.isFavorite || it.rating >= 4 }
+        fun isNonMeal(r: Recipe) = r.category.trim().lowercase() in nonMealCategories
+        fun nutrientScore(r: Recipe): Double {
+            if (r.calories <= 0) return -1.0
+            // Reward strong protein + fiber per 100 kcal
+            return (r.protein * 2.5 + r.fiber * 3.0) / (r.calories / 100.0).coerceAtLeast(1.0)
+        }
+
+        val mealFresh = fresh.filterNot(::isNonMeal)
+        val nonMealFresh = fresh.filter(::isNonMeal)
+
+        // Reserve at most 12 slots for fresh favorites / 4-5★ meal recipes so unrated scanned cookbook recipes shine.
+        mealFresh.filter { it.isFavorite || it.rating >= 4 }
             .shuffled(rng)
             .take(12)
             .forEach { selected[it.id] = it }
 
-        // Round-robin across shuffled category buckets so Breakfasts, Soups/Salads, Mains, Sides, Snacks all appear.
-        val buckets = fresh.filterNot { it.id in selected }
-            .shuffled(rng)
+        // Group remaining meal recipes by chapter, interleaving nutrient-dense picks with general/unestimated picks.
+        val buckets = mealFresh.filterNot { it.id in selected }
             .groupBy { it.category.trim().lowercase().ifBlank { "uncategorized" } }
             .values
-            .map { it.toMutableList() }
+            .map { group ->
+                val shuffled = group.shuffled(rng)
+                val withNut = shuffled.filter { it.calories > 0 }.sortedByDescending(::nutrientScore)
+                val withoutNut = shuffled.filter { it.calories <= 0 }
+                // Take top half of nutrient-dense items in random order + remaining items so every run stays fresh
+                val topDense = withNut.take((withNut.size + 1) / 2).shuffled(rng)
+                val restDense = withNut.drop((withNut.size + 1) / 2).shuffled(rng)
+                buildList {
+                    val maxLen = maxOf(topDense.size, withoutNut.size, restDense.size)
+                    for (i in 0 until maxLen) {
+                        topDense.getOrNull(i)?.let(::add)
+                        withoutNut.getOrNull(i)?.let(::add)
+                        restDense.getOrNull(i)?.let(::add)
+                    }
+                }.toMutableList()
+            }
             .shuffled(rng)
 
+        val mealCap = (maxCandidates - 4).coerceAtLeast(24)
         var addedInPass = true
-        while (selected.size < maxCandidates && addedInPass) {
+        while (selected.size < mealCap && addedInPass) {
             addedInPass = false
             for (bucket in buckets) {
-                if (selected.size >= maxCandidates) break
+                if (selected.size >= mealCap) break
                 if (bucket.isNotEmpty()) {
                     val next = bucket.removeAt(0)
                     selected[next.id] = next
@@ -175,9 +210,19 @@ Return only valid JSON in this exact shape: {"meals":[{"date":"YYYY-MM-DD","type
             }
         }
 
+        // Allow up to 4 healthy accompaniments/sauces/snacks from non-meal chapters (or fill remaining slots with meals)
+        nonMealFresh.shuffled(rng).take(minOf(4, maxCandidates - selected.size)).forEach { selected[it.id] = it }
+        for (bucket in buckets) {
+            while (selected.size < maxCandidates && bucket.isNotEmpty()) {
+                val next = bucket.removeAt(0)
+                selected[next.id] = next
+            }
+        }
+
         // Only dip into recently planned recipes if the total library has fewer than 24 fresh dishes.
-        if (fresh.size < 24 && selected.size < maxCandidates) {
-            fallback.sortedByDescending { it.rating }
+        if (mealFresh.size < 24 && selected.size < maxCandidates) {
+            fallback.filterNot(::isNonMeal)
+                .sortedByDescending { it.rating }
                 .take(maxCandidates - selected.size)
                 .forEach { selected[it.id] = it }
         }
@@ -227,6 +272,7 @@ Return only valid JSON in this exact shape: {"meals":[{"date":"YYYY-MM-DD","type
             val type = item.optString("type")
             val nutrition = item.optJSONObject("nutrition").nutritionValues()
             val title = item.optString("title", "Mediterranean meal").trim()
+            val servingSize = item.optString("servingSize").trim()
             val matchedRecipe = savedRecipes.firstOrNull { it.title.equals(title, ignoreCase = true) }
             val ingredients = item.optJSONArray("ingredients").toStrings().ifEmpty { matchedRecipe?.ingredients.orEmpty() }
             val steps = item.optJSONArray("steps").toStrings().ifEmpty { matchedRecipe?.steps.orEmpty() }
@@ -241,7 +287,8 @@ Return only valid JSON in this exact shape: {"meals":[{"date":"YYYY-MM-DD","type
                 nutrition["fat"] ?: matchedRecipe?.fat ?: 0,
                 nutrition["fiber"] ?: matchedRecipe?.fiber ?: 0,
                 matchedRecipe?.id, servings = servings,
-                estimatedNutrition = nutrition.keys.ifEmpty { matchedRecipe?.estimatedNutrition.orEmpty() }
+                estimatedNutrition = nutrition.keys.ifEmpty { matchedRecipe?.estimatedNutrition.orEmpty() },
+                servingSize = servingSize.ifBlank { if (servings > 1) "1/$servings of batch" else "1 serving" }
             )
         }
         require(meals.size == 28 && meals.map { it.id }.distinct().size == 28) { "Gemini returned an incomplete plan or included excluded foods. Please generate it again." }

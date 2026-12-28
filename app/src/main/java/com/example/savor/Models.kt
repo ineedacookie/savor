@@ -131,7 +131,8 @@ data class Meal(
     val servings: Int = 2,
     val servingOverride: Int? = null,
     val estimatedNutrition: Set<String> = emptySet(),
-    val reportedZeroNutrition: Set<String> = emptySet()
+    val reportedZeroNutrition: Set<String> = emptySet(),
+    val servingSize: String = ""
 ) {
     val servingCount: Int get() = servingOverride ?: servings
 
@@ -147,6 +148,7 @@ data class Meal(
         put("notes", notes)
         put("servings", servings)
         put("servingOverride", servingOverride)
+        if (servingSize.isNotBlank()) put("servingSize", servingSize)
     }
 
     companion object {
@@ -162,7 +164,8 @@ data class Meal(
             servings = json.optInt("servings", 2).coerceAtLeast(1),
             servingOverride = json.optInt("servingOverride").takeIf { it > 0 },
             estimatedNutrition = json.optJSONArray("estimatedNutrition").toStrings().toSet(),
-            reportedZeroNutrition = json.optJSONArray("reportedZeroNutrition").toStrings().toSet()
+            reportedZeroNutrition = json.optJSONArray("reportedZeroNutrition").toStrings().toSet(),
+            servingSize = json.optString("servingSize").trim()
         )
     }
 }
@@ -181,7 +184,8 @@ fun Recipe.asMeal(id: String, date: String = "", type: String = "", servingCount
     servings = servings,
     servingOverride = servingCount.takeIf { it != servings },
     estimatedNutrition = estimatedNutrition,
-    reportedZeroNutrition = reportedZeroNutrition
+    reportedZeroNutrition = reportedZeroNutrition,
+    servingSize = if (servings > 1) "1/$servings of recipe" else "1 serving"
 )
 
 fun JSONArray?.toStrings(): List<String> = this?.let { array ->
