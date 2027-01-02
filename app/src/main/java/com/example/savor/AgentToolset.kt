@@ -869,6 +869,7 @@ internal class AgentToolset(
                         .put("carbs", m.carbs)
                         .put("fat", m.fat)
                         .put("fiber", m.fiber)
+                        .put("locked", m.locked)
                         .apply {
                             if (includeMealPortions && portions.isNotEmpty()) {
                                 put("servings_per_person", JSONObject(portions.associate { it.member.name to it.servingsFor(m) }))
@@ -1071,23 +1072,59 @@ internal class AgentToolset(
             }
         }
 
-        // 6. Regenerate specific slots with AI
+        // 6. Quick-rotate specific slots from saved recipe library (falls back to AI if <2 matching recipes)
+        val allLibraryRecipes = recipesById.values.toList()
+        args.optJSONArray("rotate_slots").objects().forEach { item ->
+            val date = item.optString("date").trim()
+            val type = normalizeType(item.optString("type"))
+            val parsedDate = runCatching { LocalDate.parse(date) }.getOrNull()
+            if (type != null && parsedDate != null) {
+                val id = "$date-$type"
+                val current = byId[id]
+                val wkDates = (0..6).map { parsedDate.with(DayOfWeek.MONDAY).plusDays(it.toLong()).toString() }.toSet()
+                val picked = pickNextLibraryMeal(
+                    slotDate = date,
+                    slotType = type,
+                    currentMeal = current,
+                    recipes = allLibraryRecipes,
+                    plan = byId.values.toList(),
+                    weekDates = wkDates,
+                    defaultServings = defaultServings
+                )
+                if (picked != null) {
+                    byId[id] = picked.first.copy(locked = current?.locked ?: false)
+                    changedSlots++
+                } else {
+                    val seed = current ?: Meal(id, date, type, "Previous meal", "", emptyList(), emptyList(), 0, 0, 0, 0, 0, servings = defaultServings)
+                    val sameDay = byId.values.filter { it.date == date }
+                    runCatching { client.replaceMeal(seed, familyNutrition = familyNutSpec, dayMeals = sameDay) }
+                        .onSuccess { replaced ->
+                            byId[id] = replaced.copy(locked = current?.locked ?: false)
+                            changedSlots++
+                        }
+                        .onFailure { errors += "Failed to rotate $id: ${it.message}" }
+                }
+            }
+        }
+
+        // 7. Regenerate specific slots with AI
         args.optJSONArray("regenerate_slots").objects().take(7).forEach { item ->
             val date = item.optString("date").trim()
             val type = normalizeType(item.optString("type"))
             if (type != null && runCatching { LocalDate.parse(date) }.isSuccess) {
                 val id = "$date-$type"
                 val seed = byId[id] ?: Meal(id, date, type, "Previous meal", "", emptyList(), emptyList(), 0, 0, 0, 0, 0, servings = defaultServings)
-                runCatching { client.replaceMeal(seed, familyNutrition = familyNutSpec) }
+                val sameDay = byId.values.filter { it.date == date }
+                runCatching { client.replaceMeal(seed, familyNutrition = familyNutSpec, dayMeals = sameDay) }
                     .onSuccess { replaced ->
-                        byId[id] = replaced
+                        byId[id] = replaced.copy(locked = seed.locked)
                         changedSlots++
                     }
                     .onFailure { errors += "Failed to regenerate $id: ${it.message}" }
             }
         }
 
-        // 7. Update servings, serving_size, or notes on existing slots
+        // 8. Update servings, serving_size, notes, or locked (pin) state on existing slots
         args.optJSONArray("update_slots").objects().forEach { item ->
             val date = item.optString("date").trim()
             val type = normalizeType(item.optString("type"))
@@ -1099,7 +1136,13 @@ internal class AgentToolset(
                 val nextSrv = if (item.has("servings")) item.optInt("servings", existing.servingCount).coerceIn(1, 12) else existing.servingCount
                 val nextNotes = if (item.has("notes")) item.optString("notes", existing.notes) else existing.notes
                 val nextSize = if (item.has("serving_size")) item.optString("serving_size", existing.servingSize).trim() else existing.servingSize
-                byId[id] = existing.copy(servingOverride = nextSrv.takeIf { it != existing.servings }, notes = nextNotes, servingSize = nextSize)
+                val nextLocked = if (item.has("locked")) item.optBoolean("locked", existing.locked) else existing.locked
+                byId[id] = existing.copy(
+                    servingOverride = nextSrv.takeIf { it != existing.servings },
+                    notes = nextNotes,
+                    servingSize = nextSize,
+                    locked = nextLocked
+                )
                 changedSlots++
             }
         }
@@ -1190,6 +1233,10 @@ internal class AgentToolset(
 
     private suspend fun rebuildShoppingList(args: JSONObject, changes: MutableList<String>): JSONObject {
         val requestedDates = args.optJSONArray("dates").toStrings().toSet()
+        val requestedTypes = args.optJSONArray("meal_types").toStrings()
+            .mapNotNull { raw -> allMealTypes.firstOrNull { it.equals(raw.trim(), ignoreCase = true) } }
+            .toSet()
+        val activeTypes = requestedTypes.ifEmpty { bridge.settings.visibleMealTypes }
         val plan = bridge.currentPlan()
         val dates = when {
             requestedDates.isNotEmpty() -> requestedDates
@@ -1199,8 +1246,8 @@ internal class AgentToolset(
                 (0..6).map { wk.plusDays(it.toLong()).toString() }.toSet()
             }
         }
-        val sourceMeals = plan.filter { it.date in dates }
-        if (sourceMeals.isEmpty()) return JSONObject().put("error", "No planned meals found on ${dates.sorted().joinToString()}.")
+        val sourceMeals = plan.filter { it.date in dates && it.type in activeTypes }
+        if (sourceMeals.isEmpty()) return JSONObject().put("error", "No planned meals matching ${activeTypes.joinToString()} found on ${dates.sorted().joinToString()}.")
         val scaledMeals = sourceMeals.map { meal ->
             meal.copy(
                 ingredients = meal.ingredients.map { it.scaleIngredient(meal.servings, meal.servingCount) },
@@ -1217,6 +1264,7 @@ internal class AgentToolset(
         return JSONObject()
             .put("rebuilt", true)
             .put("total_items", total)
+            .put("meal_types", JSONArray(allMealTypes.filter { it in activeTypes }))
             .put("dates", JSONArray(actualDates.sorted()))
     }
 
@@ -1429,6 +1477,10 @@ internal class AgentToolset(
             .put("default_servings", bridge.settings.servings)
             .put("use_shared_text_for_planning", bridge.settings.useSharedTextForPlanning)
             .put("use_recent_chat_context", bridge.settings.useRecentChatContext)
+            .put("visible_meal_types", JSONArray(allMealTypes.filter { it in bridge.settings.visibleMealTypes }))
+            .put("plan_week_overview", bridge.settings.planWeekOverview)
+            .put("show_plan_card_macros", bridge.settings.showPlanMacrosOnCards)
+            .put("show_plan_daily_targets", bridge.settings.showPlanDailyTargets)
             .put("gemini_model", bridge.settings.geminiModel.label)
             .put("active_cooking", cooking?.let { c ->
                 JSONObject()
@@ -1452,12 +1504,25 @@ internal class AgentToolset(
         val nextServings = if (args.has("servings") && !args.isNull("servings")) args.optInt("servings").coerceIn(1, 12) else null
         val nextShared = if (args.has("use_shared_text_for_planning")) args.optBoolean("use_shared_text_for_planning") else null
         val nextContext = if (args.has("use_recent_chat_context")) args.optBoolean("use_recent_chat_context") else null
+        val nextVisibleTypes = if (args.has("visible_meal_types") && !args.isNull("visible_meal_types")) {
+            args.optJSONArray("visible_meal_types").toStrings()
+                .mapNotNull { raw -> allMealTypes.firstOrNull { it.equals(raw.trim(), ignoreCase = true) } }
+                .toSet()
+                .ifEmpty { allMealTypes.toSet() }
+        } else null
+        val nextWeekOverview = if (args.has("plan_week_overview")) args.optBoolean("plan_week_overview") else null
+        val nextCardMacros = if (args.has("show_plan_card_macros")) args.optBoolean("show_plan_card_macros") else null
+        val nextDailyTargets = if (args.has("show_plan_daily_targets")) args.optBoolean("show_plan_daily_targets") else null
 
         bridge.updatePreferences(
             stylePrompt = nextPrompt,
             servings = nextServings,
             useSharedText = nextShared,
-            useRecentContext = nextContext
+            useRecentContext = nextContext,
+            visibleMealTypes = nextVisibleTypes,
+            planWeekOverview = nextWeekOverview,
+            showPlanCardMacros = nextCardMacros,
+            showPlanDailyTargets = nextDailyTargets
         )
         changes += "Updated app settings."
         return getAppSettings()
@@ -1855,16 +1920,17 @@ internal class AgentToolset(
             ),
             decl(
                 "bulk_update_meal_plan",
-                "Bulk add, replace, regenerate, swap, copy, update servings/serving_size/notes, clear slots/days, or save planned meals to Recipes. Valid types: Breakfast, Lunch, Dinner, Snack.",
+                "Bulk add, replace, quick-rotate from library (rotate_slots), AI-regenerate, pin/unpin (locked), swap, copy, update servings/serving_size/notes, clear slots/days, or save planned meals to Recipes. Valid types: Breakfast, Lunch, Dinner, Snack.",
                 """{
                     "type":"OBJECT",
                     "properties":{
                         "set_from_recipes":{"type":"ARRAY","items":{"type":"OBJECT","properties":{"date":{"type":"STRING"},"type":{"type":"STRING"},"recipe_id":{"type":"INTEGER"},"servings":{"type":"INTEGER"},"serving_size":{"type":"STRING"}},"required":["date","type","recipe_id"]}},
                         "set_custom_meals":{"type":"ARRAY","items":{"type":"OBJECT","properties":{"date":{"type":"STRING"},"type":{"type":"STRING"},"title":{"type":"STRING"},"serving_size":{"type":"STRING"},"summary":{"type":"STRING"},"ingredients":{"type":"ARRAY","items":{"type":"STRING"}},"steps":{"type":"ARRAY","items":{"type":"STRING"}},"servings":{"type":"INTEGER"},"calories":{"type":"INTEGER"},"protein":{"type":"INTEGER"},"carbs":{"type":"INTEGER"},"fat":{"type":"INTEGER"},"fiber":{"type":"INTEGER"}},"required":["date","type","title","ingredients","steps"]}},
+                        "rotate_slots":{"type":"ARRAY","items":{"type":"OBJECT","properties":{"date":{"type":"STRING"},"type":{"type":"STRING"}},"required":["date","type"]}},
                         "regenerate_slots":{"type":"ARRAY","items":{"type":"OBJECT","properties":{"date":{"type":"STRING"},"type":{"type":"STRING"}},"required":["date","type"]}},
                         "swap_slots":{"type":"ARRAY","items":{"type":"OBJECT","properties":{"date_a":{"type":"STRING"},"type_a":{"type":"STRING"},"date_b":{"type":"STRING"},"type_b":{"type":"STRING"}},"required":["date_a","type_a","date_b","type_b"]}},
                         "copy_days":{"type":"ARRAY","items":{"type":"OBJECT","properties":{"from_date":{"type":"STRING"},"to_date":{"type":"STRING"}},"required":["from_date","to_date"]}},
-                        "update_slots":{"type":"ARRAY","items":{"type":"OBJECT","properties":{"date":{"type":"STRING"},"type":{"type":"STRING"},"meal_id":{"type":"STRING"},"servings":{"type":"INTEGER"},"serving_size":{"type":"STRING"},"notes":{"type":"STRING"}}}},
+                        "update_slots":{"type":"ARRAY","items":{"type":"OBJECT","properties":{"date":{"type":"STRING"},"type":{"type":"STRING"},"meal_id":{"type":"STRING"},"servings":{"type":"INTEGER"},"serving_size":{"type":"STRING"},"notes":{"type":"STRING"},"locked":{"type":"BOOLEAN"}}}},
                         "clear_slots":{"type":"ARRAY","items":{"type":"OBJECT","properties":{"date":{"type":"STRING"},"type":{"type":"STRING","description":"Breakfast|Lunch|Dinner|Snack, or ALL to clear entire day."}},"required":["date"]}},
                         "save_meals_to_recipes":{"type":"ARRAY","items":{"type":"OBJECT","properties":{"meal_id":{"type":"STRING"},"title":{"type":"STRING"},"book_id":{"type":"INTEGER"},"category":{"type":"STRING"}},"required":["meal_id"]}}
                     }
@@ -1880,10 +1946,13 @@ internal class AgentToolset(
             ),
             decl(
                 "rebuild_shopping_list",
-                "Consolidate and rebuild the shopping list from planned meals on the given dates (YYYY-MM-DD).",
+                "Consolidate and rebuild the shopping list from planned meals on the given dates (YYYY-MM-DD) and optional meal_types (defaults to currently visible meal types).",
                 """{
                     "type":"OBJECT",
-                    "properties":{"dates":{"type":"ARRAY","items":{"type":"STRING"}}}
+                    "properties":{
+                        "dates":{"type":"ARRAY","items":{"type":"STRING"}},
+                        "meal_types":{"type":"ARRAY","items":{"type":"STRING"}}
+                    }
                 }"""
             ),
             decl(
@@ -1981,18 +2050,22 @@ internal class AgentToolset(
         AgentToolDomain.SETTINGS_AND_COOKING -> listOf(
             decl(
                 "get_app_settings",
-                "Read meal-planning style prompt, default servings, toggles, model, and active cooking session.",
+                "Read meal-planning style prompt, default servings, Plan view settings (visible meal types, Day/Week view, card macros), toggles, model, and active cooking session.",
                 """{"type":"OBJECT","properties":{}}"""
             ),
             decl(
                 "update_app_settings",
-                "Update meal-planning style prompt, refine preferences, default servings (1..12), or sharing/context toggles.",
+                "Update meal-planning style prompt, refine preferences, default servings (1..12), Plan view settings (visible_meal_types, plan_week_overview, show_plan_card_macros, show_plan_daily_targets), or sharing/context toggles.",
                 """{
                     "type":"OBJECT",
                     "properties":{
                         "style_prompt":{"type":"STRING"},
                         "refine_request":{"type":"STRING","description":"Natural-language adjustment to refine current style_prompt."},
                         "servings":{"type":"INTEGER"},
+                        "visible_meal_types":{"type":"ARRAY","items":{"type":"STRING","enum":["Breakfast","Lunch","Dinner","Snack"]}},
+                        "plan_week_overview":{"type":"BOOLEAN"},
+                        "show_plan_card_macros":{"type":"BOOLEAN"},
+                        "show_plan_daily_targets":{"type":"BOOLEAN"},
                         "use_shared_text_for_planning":{"type":"BOOLEAN"},
                         "use_recent_chat_context":{"type":"BOOLEAN"}
                     }

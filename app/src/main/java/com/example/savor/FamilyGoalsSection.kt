@@ -37,64 +37,78 @@ internal fun DailyNutritionAndPortionsCard(
         members.allocateWholeServings(year, dayMeals)
     }
 
-    Surface(
-        color = PortionPanel,
-        shape = RoundedCornerShape(14.dp),
-        modifier = Modifier.fillMaxWidth().clickable { showMoreMacros = !showMoreMacros }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { showMoreMacros = !showMoreMacros }
+            .padding(horizontal = 2.dp, vertical = 2.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        Column(
-            Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+        if (allocations.isEmpty()) {
+            val kcal = dayMeals.sumOf { it.calories }
+            val p = dayMeals.sumOf { it.protein }
+            val c = dayMeals.sumOf { it.carbs }
+            val f = dayMeals.sumOf { it.fat }
+            val fib = dayMeals.sumOf { it.fiber }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("Day total", fontSize = 12.sp, color = PortionMuted, modifier = Modifier.weight(1f))
+                Text("$kcal kcal · ${p}g P · ${fib}g fib", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = PortionOlive)
+            }
+            if (showMoreMacros) {
+                Text("${c}g carbs · ${f}g fat", fontSize = 11.sp, color = PortionMuted)
+            }
+        } else if (!showMoreMacros && allocations.size > 1 &&
+            allocations.map { it.dayMacros(dayMeals).calories }.distinct().size == 1
         ) {
-            if (allocations.isEmpty()) {
-                val kcal = dayMeals.sumOf { it.calories }
-                val p = dayMeals.sumOf { it.protein }
-                val c = dayMeals.sumOf { it.carbs }
-                val f = dayMeals.sumOf { it.fat }
-                val fib = dayMeals.sumOf { it.fiber }
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text("Daily total", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = PortionInk, modifier = Modifier.weight(1f))
-                    Text("$kcal kcal · ${p}g P · ${fib}g fib", fontSize = 12.sp, color = PortionOlive)
-                }
-                if (showMoreMacros) {
-                    Text("${c}g carbs · ${f}g fat", fontSize = 11.sp, color = PortionMuted)
-                }
-            } else {
-                allocations.forEach { plan ->
-                    val totals = plan.dayMacros(dayMeals)
-                    val target = plan.targets
-                    val extras = dayMeals.mapNotNull { meal ->
-                        val count = plan.servingsFor(meal)
-                        if (count > 1) "${count}× ${meal.type.lowercase()}" else null
-                    }.joinToString(", ")
-
-                    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                buildString {
-                                    append(plan.member.name)
-                                    if (extras.isNotBlank()) append(" ($extras)")
-                                },
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = PortionInk,
-                                modifier = Modifier.weight(1f)
-                            )
-                            val kcalText = if (target != null) "${totals.calories}/${target.calories} kcal" else "${totals.calories} kcal"
-                            Text(
-                                "$kcalText · ${totals.protein}g P · ${totals.fiber}g fib",
-                                fontSize = 12.sp,
-                                color = PortionOlive
-                            )
+            // When everyone eats 1 serving each (same daily macros), show a single calm line instead of repeating numbers per person!
+            val shared = allocations.first().dayMacros(dayMeals)
+            val targets = allocations.mapNotNull { it.targets?.calories }
+            val targetLabel = when {
+                targets.isEmpty() -> "${shared.calories} kcal"
+                targets.min() == targets.max() -> "${shared.calories} / ${targets.first()} kcal"
+                else -> "${shared.calories} kcal (goals ${targets.min()}–${targets.max()})"
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "$targetLabel · ${shared.protein}g P · ${shared.fiber}g fib",
+                    fontSize = 12.sp,
+                    color = PortionMuted,
+                    modifier = Modifier.weight(1f)
+                )
+                Text("Details", fontSize = 11.sp, color = PortionOlive)
+            }
+        } else {
+            allocations.forEach { plan ->
+                val totals = plan.dayMacros(dayMeals)
+                val target = plan.targets
+                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            plan.member.name,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = PortionInk,
+                            modifier = Modifier.weight(1f)
+                        )
+                        val kcalText = if (target != null) "${totals.calories}/${target.calories} kcal" else "${totals.calories} kcal"
+                        Text(
+                            "$kcalText · ${totals.protein}g P · ${totals.fiber}g fib",
+                            fontSize = 12.sp,
+                            color = PortionMuted
+                        )
+                    }
+                    if (showMoreMacros) {
+                        val extras = dayMeals.mapNotNull { meal ->
+                            val count = plan.servingsFor(meal)
+                            if (count > 1) "${count}× ${meal.type.lowercase()}" else null
+                        }.joinToString(", ")
+                        val extraPrefix = if (extras.isNotBlank()) "$extras · " else ""
+                        val sub = if (target != null) {
+                            "${extraPrefix}Goal ${target.protein}g P · ${totals.carbs}/${target.carbs}g C · ${totals.fat}/${target.fat}g F · ${target.fiber}g fib"
+                        } else {
+                            "$extraPrefix${totals.carbs}g C · ${totals.fat}g F"
                         }
-                        if (showMoreMacros) {
-                            val sub = if (target != null) {
-                                "Goal ${target.protein}g P · ${totals.carbs}/${target.carbs}g C · ${totals.fat}/${target.fat}g F · ${target.fiber}g fib"
-                            } else {
-                                "${totals.carbs}g C · ${totals.fat}g F"
-                            }
-                            Text(sub, fontSize = 11.sp, color = PortionMuted)
-                        }
+                        Text(sub, fontSize = 11.sp, color = PortionMuted)
                     }
                 }
             }

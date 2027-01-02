@@ -159,8 +159,20 @@ private fun SavorApp(
     var guideStepIndex by remember { mutableIntStateOf(0) }
     val guideCache = remember { mutableMapOf<List<Any>, List<CookingStep>>() }
     var confirmCopyWeek by remember { mutableStateOf(false) }
-    var mealToReplace by remember { mutableStateOf<Meal?>(null) }
-    var chooseRecipe by remember { mutableStateOf(false) }
+    var planViewConfig by remember {
+        mutableStateOf(
+            PlanViewConfig(
+                visibleMealTypes = settings.visibleMealTypes,
+                weekOverview = settings.planWeekOverview,
+                showCardMacros = settings.showPlanMacrosOnCards,
+                showDailyTargets = settings.showPlanDailyTargets
+            )
+        )
+    }
+    var shopMealTypes by remember { mutableStateOf(settings.visibleMealTypes) }
+    var showSettingsPlanViewSheet by remember { mutableStateOf(false) }
+    var planUndoSnapshot by remember { mutableStateOf<MealUndoSnapshot?>(null) }
+    val seenRotateIdsBySlot = remember { mutableMapOf<String, Set<Long>>() }
     var activeShopPart by remember { mutableIntStateOf(0) }
     var prompt by remember { mutableStateOf(settings.stylePrompt) }
     var servings by remember { mutableIntStateOf(settings.servings) }
@@ -744,7 +756,11 @@ private fun SavorApp(
             stylePrompt: String?,
             servings: Int?,
             useSharedText: Boolean?,
-            useRecentContext: Boolean?
+            useRecentContext: Boolean?,
+            visibleMealTypes: Set<String>?,
+            planWeekOverview: Boolean?,
+            showPlanCardMacros: Boolean?,
+            showPlanDailyTargets: Boolean?
         ): Unit = withContext(Dispatchers.Main) {
             stylePrompt?.let { prompt = it; appSettings.stylePrompt = it }
             servings?.let { val s = it.coerceIn(1, 12); appSettings.servings = s; updateDefaultServings(s) }
@@ -757,6 +773,26 @@ private fun SavorApp(
                 useChatContext = useRecentContext
                 appSettings.useRecentChatContext = useRecentContext
             }
+            var nextView = planViewConfig
+            if (visibleMealTypes != null) {
+                val normalized = allMealTypes.filter { it in visibleMealTypes }.toSet().ifEmpty { allMealTypes.toSet() }
+                appSettings.visibleMealTypes = normalized
+                nextView = nextView.copy(visibleMealTypes = normalized)
+                shopMealTypes = normalized
+            }
+            if (planWeekOverview != null) {
+                appSettings.planWeekOverview = planWeekOverview
+                nextView = nextView.copy(weekOverview = planWeekOverview)
+            }
+            if (showPlanCardMacros != null) {
+                appSettings.showPlanMacrosOnCards = showPlanCardMacros
+                nextView = nextView.copy(showCardMacros = showPlanCardMacros)
+            }
+            if (showPlanDailyTargets != null) {
+                appSettings.showPlanDailyTargets = showPlanDailyTargets
+                nextView = nextView.copy(showDailyTargets = showPlanDailyTargets)
+            }
+            planViewConfig = nextView
         }
 
         private fun updateDefaultServings(next: Int) {
@@ -882,8 +918,104 @@ private fun SavorApp(
             }
         }
     }
+    fun updatePlanViewConfig(next: PlanViewConfig) {
+        val normalizedTypes = allMealTypes.filter { it in next.visibleMealTypes }.toSet().ifEmpty { allMealTypes.toSet() }
+        val clean = next.copy(visibleMealTypes = normalizedTypes)
+        val typesChanged = clean.visibleMealTypes != planViewConfig.visibleMealTypes
+        planViewConfig = clean
+        settings.visibleMealTypes = clean.visibleMealTypes
+        settings.planWeekOverview = clean.weekOverview
+        settings.showPlanMacrosOnCards = clean.showCardMacros
+        settings.showPlanDailyTargets = clean.showDailyTargets
+        if (typesChanged) {
+            shopMealTypes = clean.visibleMealTypes
+        }
+    }
+    fun saveDayAdjustedPlan(updatedPlan: List<Meal>, targetDate: String) {
+        val household = familyMembers
+        if (household.isEmpty()) {
+            savePlan(updatedPlan)
+            return
+        }
+        val year = LocalDate.now().year
+        val adjustedDay = updatedPlan.filter { it.date == targetDate }
+            .withWholeFamilyBatchServings(household, year)
+            .associateBy { it.id }
+        savePlan(updatedPlan.map { adjustedDay[it.id] ?: it })
+    }
+    fun aiReplaceSlot(seedMeal: Meal, recordUndo: Boolean = true) {
+        val prev = plan.firstOrNull { it.id == seedMeal.id }
+        val household = familyMembers
+        val sameDay = plan.filter { it.date == seedMeal.date }
+        runAi {
+            val replacement = client.replaceMeal(
+                seedMeal,
+                familyNutrition = household.planningTargets(LocalDate.now().year),
+                dayMeals = sameDay
+            ).copy(locked = prev?.locked ?: false)
+            val next = plan.filterNot { it.id == seedMeal.id } + replacement
+            saveDayAdjustedPlan(next, seedMeal.date)
+            if (recordUndo) {
+                planUndoSnapshot = MealUndoSnapshot(seedMeal.id, seedMeal.date, seedMeal.type, prev, replacement.title)
+            }
+        }
+    }
+    fun quickRotateSlot(slotDate: String, slotType: String, currentMeal: Meal?) {
+        if (currentMeal?.locked == true) return
+        val slotId = "$slotDate-$slotType"
+        val defaultSrv = familyMembers.size.takeIf { it > 0 } ?: servings
+        val seen = seenRotateIdsBySlot[slotId].orEmpty()
+        val picked = pickNextLibraryMeal(
+            slotDate = slotDate,
+            slotType = slotType,
+            currentMeal = currentMeal,
+            recipes = recipes,
+            plan = plan,
+            weekDates = weekDates,
+            defaultServings = defaultSrv,
+            seenRecipeIds = seen
+        )
+        if (picked != null) {
+            val (nextMeal, recipeId) = picked
+            seenRotateIdsBySlot[slotId] = seen + recipeId
+            val next = plan.filterNot { it.id == slotId } + nextMeal
+            saveDayAdjustedPlan(next, slotDate)
+            if (slotDate !in selectedDates && slotDate in weekDates) {
+                selectedDates = selectedDates + slotDate
+            }
+            planUndoSnapshot = MealUndoSnapshot(slotId, slotDate, slotType, currentMeal, nextMeal.title)
+        } else {
+            val seed = currentMeal ?: Meal(
+                id = slotId,
+                date = slotDate,
+                type = slotType,
+                title = slotType,
+                summary = "",
+                ingredients = emptyList(),
+                steps = emptyList(),
+                calories = 0,
+                protein = 0,
+                carbs = 0,
+                fat = 0,
+                fiber = 0,
+                servings = defaultSrv
+            )
+            aiReplaceSlot(seed, recordUndo = true)
+        }
+    }
+    fun undoLastRotate() {
+        val snap = planUndoSnapshot ?: return
+        planUndoSnapshot = null
+        val restored = if (snap.previousMeal != null) {
+            plan.filterNot { it.id == snap.slotId } + snap.previousMeal
+        } else {
+            plan.filterNot { it.id == snap.slotId }
+        }
+        saveDayAdjustedPlan(restored, snap.date)
+    }
     fun generateShoppingList() {
-        val sourceMeals = plan.filter { it.date in selectedDates }
+        val activeTypes = shopMealTypes.ifEmpty { allMealTypes.toSet() }
+        val sourceMeals = plan.filter { it.date in selectedDates && it.type in activeTypes }
         val selectedMeals = sourceMeals.map { meal ->
             meal.copy(
                 ingredients = meal.ingredients.map { it.scaleIngredient(meal.servings, meal.servingCount) },
@@ -892,7 +1024,7 @@ private fun SavorApp(
             )
         }
         if (selectedMeals.isEmpty()) {
-            status = "Choose at least one planned day."
+            status = "Choose at least one planned day and meal type."
             return
         }
         runAi {
@@ -1003,27 +1135,59 @@ private fun SavorApp(
         ) { padding ->
             when (screen) {
                 "Nutrition" -> NutritionScreen(Modifier.padding(padding), foodLog, nutritionDate, familyMembers) { nutritionDate = it }
-                "Plan" -> WeekScreen(
-                    Modifier.padding(padding), plan, visibleWeekStart, focusedDate, expandedMealIds, busy, status, hasGeminiKey, sharedMealText.isNotBlank() && useSharedTextForPlanning,
+                "Plan" -> PlanScreen(
+                    modifier = Modifier.padding(padding),
+                    plan = plan,
+                    recipes = recipes,
+                    weekStart = visibleWeekStart,
+                    focusedDate = focusedDate,
+                    expanded = expandedMealIds,
+                    busy = busy,
+                    status = status,
+                    hasApiKey = hasGeminiKey,
+                    hasSharedContext = sharedMealText.isNotBlank() && useSharedTextForPlanning,
                     familyMembers = familyMembers,
-                    onOpenSettings = { settingsReturnScreen = "Plan"; screen = "Settings" },
+                    viewConfig = planViewConfig,
+                    defaultServings = familyMembers.size.takeIf { it > 0 } ?: servings,
+                    undoSnapshot = planUndoSnapshot,
                     canCopyPreviousWeek = previousWeekMeals.isNotEmpty(),
+                    onUpdateViewConfig = ::updatePlanViewConfig,
+                    onOpenSettings = { settingsReturnScreen = "Plan"; screen = "Settings" },
                     onCopyPreviousWeek = {
                         if (plan.any { it.date in weekDates }) confirmCopyWeek = true else copyPreviousWeek()
                     },
                     onWeekChange = { weekStart ->
                         visibleWeekStart = weekStart
+                        planUndoSnapshot = null
                         focusedDate = if (weekStart == LocalDate.now().with(java.time.DayOfWeek.MONDAY)) LocalDate.now().toString() else weekStart.toString()
                         selectedDates = plan.map { it.date }.filter { it in weekStart.weekDates() }.toSet()
                     },
                     onFocusDate = { focusedDate = it },
                     onToggleExpanded = { id -> expandedMealIds = if (id in expandedMealIds) expandedMealIds - id else expandedMealIds + id },
                     onCook = { lastCookingScreen = "Cook"; openMeal(it, "Plan") },
-                    onReplace = { mealToReplace = it },
+                    onQuickRotateSlot = ::quickRotateSlot,
+                    onAiReplaceMeal = { seed -> aiReplaceSlot(seed, recordUndo = true) },
+                    onPickSavedRecipeForSlot = { slotDate, slotType, recipe, current ->
+                        val slotId = "$slotDate-$slotType"
+                        val srv = current?.servingCount ?: (familyMembers.size.takeIf { it > 0 } ?: servings)
+                        val replacement = recipe.asMeal(slotId, slotDate, slotType, srv)
+                            .copy(locked = current?.locked ?: false)
+                        saveDayAdjustedPlan(plan.filterNot { it.id == slotId } + replacement, slotDate)
+                        if (slotDate !in selectedDates && slotDate in weekDates) {
+                            selectedDates = selectedDates + slotDate
+                        }
+                        planUndoSnapshot = MealUndoSnapshot(slotId, slotDate, slotType, current, replacement.title)
+                    },
+                    onToggleLockMeal = { meal ->
+                        savePlan(plan.map { if (it.id == meal.id) it.copy(locked = !it.locked) else it })
+                    },
+                    onUndoRotate = ::undoLastRotate,
+                    onDismissUndo = { planUndoSnapshot = null },
                     onSaveRecipe = { saveMealToRecipes(it) },
                     onGenerate = {
                         val targetWeek = visibleWeekStart
                         val targetDates = targetWeek.weekDates()
+                        planUndoSnapshot = null
                         runAi {
                             val sharedContext = sharedMealText.takeIf { useSharedTextForPlanning }
                             val household = familyMembers
@@ -1036,7 +1200,7 @@ private fun SavorApp(
                                 servings = household.size.takeIf { it > 0 } ?: servings
                             ).withWholeFamilyBatchServings(household, year)
                             savePlan(plan.filterNot { it.date in targetDates } + next)
-                            focusedDate = targetWeek.toString()
+                            focusedDate = focusedDate.takeIf { it in targetDates } ?: targetWeek.toString()
                             selectedDates = next.map(Meal::date).toSet()
                             if (sharedContext != null) onSharedTextUsed()
                         }
@@ -1095,11 +1259,12 @@ private fun SavorApp(
                     onDeleteNote = { database.deleteNote(it.id); bookNotes = database.allNotes() }
                 )
                 "Shop" -> ShoppingScreen(
-                    Modifier.padding(padding), plan, selectedDates, shopping, busy, status,
-                    outOfDate = remember(shopping, plan, selectedDates) {
-                        shopping.isOutOfDate(plan.filter { it.date in selectedDates })
+                    Modifier.padding(padding), plan, selectedDates, shopMealTypes, shopping, busy, status,
+                    outOfDate = remember(shopping, plan, selectedDates, shopMealTypes) {
+                        shopping.isOutOfDate(plan.filter { it.date in selectedDates && it.type in shopMealTypes })
                     },
                     onSelectDates = { selectedDates = it },
+                    onSelectMealTypes = { shopMealTypes = it.ifEmpty { allMealTypes.toSet() } },
                     onGenerate = ::generateShoppingList,
                     onOpenPlan = { screen = "Plan" },
                     onOpenMeal = { lastCookingScreen = "Cook"; openMeal(it, "Shop") },
@@ -1157,6 +1322,8 @@ private fun SavorApp(
                         if (!enabled) onSharedTextUsed()
                     },
                     onRefine = { runAi { prompt = client.refinePrompt(prompt, refineText); settings.stylePrompt = prompt; refineText = "" } },
+                    planViewConfig = planViewConfig,
+                    onOpenPlanViewOptions = { showSettingsPlanViewSheet = true },
                     familyMembers = familyMembers,
                     onFamilyChange = { updated ->
                         settings.familyMembers = updated
@@ -1280,40 +1447,11 @@ private fun SavorApp(
                 dismissButton = { TextButton(onClick = { confirmCopyWeek = false }) { Text("Cancel") } }
             )
         }
-        mealToReplace?.let { meal ->
-            AlertDialog(
-                onDismissRequest = { mealToReplace = null; chooseRecipe = false },
-                title = { Text(if (chooseRecipe) "Choose a recipe" else "Replace ${meal.type.lowercase()}") },
-                text = {
-                    if (chooseRecipe) {
-                        val available = recipes.filterNot { it.hasExcludedFoods() }.filter { it.ingredients.isNotEmpty() && it.steps.isNotEmpty() }
-                        if (available.isEmpty()) Text("No saved recipes with ingredients and steps.")
-                        else Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
-                            available.forEach { recipe ->
-                                TextButton(onClick = {
-                                    val replacement = recipe.asMeal(meal.id, meal.date, meal.type, meal.servingCount)
-                                    savePlan(plan.map { if (it.id == meal.id) replacement else it })
-                                    mealToReplace = null
-                                    chooseRecipe = false
-                                }, modifier = Modifier.fillMaxWidth()) { Text(recipe.title) }
-                            }
-                        }
-                    } else Column {
-                        TextButton(enabled = !busy, onClick = {
-                            mealToReplace = null
-                            val household = familyMembers
-                            runAi {
-                                val replacement = client.replaceMeal(
-                                    meal,
-                                    familyNutrition = household.planningTargets(LocalDate.now().year)
-                                )
-                                if (plan.any { it == meal }) savePlan(plan.map { if (it.id == meal.id) replacement else it })
-                            }
-                        }) { Text("Generate another") }
-                        TextButton(onClick = { chooseRecipe = true }) { Text("Choose saved recipe") }
-                    }
-                },
-                confirmButton = { TextButton(onClick = { mealToReplace = null; chooseRecipe = false }) { Text("Cancel") } }
+        if (showSettingsPlanViewSheet) {
+            PlanViewOptionsSheet(
+                config = planViewConfig,
+                onChange = ::updatePlanViewConfig,
+                onDismiss = { showSettingsPlanViewSheet = false }
             )
         }
 
@@ -1465,124 +1603,6 @@ private fun loadPlan(settings: LocalSettings): List<Meal> =
     }.getOrDefault(emptyList())
 
 @Composable
-private fun WeekScreen(
-    modifier: Modifier, plan: List<Meal>, weekStart: LocalDate, focusedDate: String, expanded: Set<String>, busy: Boolean, status: String, hasApiKey: Boolean, hasSharedContext: Boolean,
-    familyMembers: List<FamilyMember>,
-    onOpenSettings: () -> Unit, canCopyPreviousWeek: Boolean, onCopyPreviousWeek: () -> Unit,
-    onWeekChange: (LocalDate) -> Unit, onFocusDate: (String) -> Unit, onToggleExpanded: (String) -> Unit,
-    onCook: (Meal) -> Unit, onReplace: (Meal) -> Unit, onSaveRecipe: (Meal) -> Unit, onGenerate: () -> Unit
-) {
-    val dates = (0..6).map { weekStart.plusDays(it.toLong()).toString() }
-    val today = LocalDate.now().toString()
-    val currentWeekStart = LocalDate.now().with(java.time.DayOfWeek.MONDAY)
-    val activeDate = focusedDate.takeIf { it in dates } ?: today.takeIf { it in dates } ?: dates.first()
-    val dayMeals = plan.filter { it.date == activeDate }.sortedBy { mealOrder(it.type) }
-    val weekHasMeals = plan.any { it.date in dates }
-    var showPlanOptions by remember(weekStart) { mutableStateOf(false) }
-    val dayListState = rememberLazyListState()
-    LaunchedEffect(activeDate, dates) {
-        val index = dates.indexOf(activeDate)
-        if (index >= 0) dayListState.scrollToItem(index)
-    }
-    LazyColumn(modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        item {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.fillMaxWidth()) {
-                IconButton(onClick = { onWeekChange(weekStart.minusWeeks(1)) }, enabled = !busy) {
-                    Icon(Icons.Default.ChevronLeft, contentDescription = "Previous week", tint = Muted)
-                }
-                Text(weekLabel(dates), modifier = Modifier.weight(1f), maxLines = 1, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = Ink)
-                if (weekStart != currentWeekStart) IconButton(onClick = { onWeekChange(currentWeekStart) }, enabled = !busy) {
-                    Icon(Icons.Default.Today, contentDescription = "Go to this week", tint = Muted)
-                }
-                IconButton(onClick = { onWeekChange(weekStart.plusWeeks(1)) }, enabled = !busy) {
-                    Icon(Icons.Default.ChevronRight, contentDescription = "Next week", tint = Muted)
-                }
-                FilledTonalButton(onClick = { if (hasApiKey) onGenerate() else onOpenSettings() }, enabled = !busy,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 7.dp)) {
-                    Icon(if (busy) Icons.Default.HourglassTop else Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(17.dp))
-                    Spacer(Modifier.width(5.dp))
-                    Text(if (busy) "Planning" else if (hasSharedContext) "From share" else "Generate", fontSize = 12.sp)
-                }
-                if (canCopyPreviousWeek && weekHasMeals) {
-                    Box {
-                        IconButton(onClick = { showPlanOptions = true }) {
-                            Icon(Icons.Default.MoreVert, contentDescription = "Plan options", tint = Muted)
-                        }
-                        DropdownMenu(expanded = showPlanOptions, onDismissRequest = { showPlanOptions = false }) {
-                            DropdownMenuItem(text = { Text("Copy previous week") }, enabled = !busy, onClick = {
-                                showPlanOptions = false
-                                onCopyPreviousWeek()
-                            })
-                            DropdownMenuItem(text = { Text("Settings") }, onClick = {
-                                showPlanOptions = false
-                                onOpenSettings()
-                            })
-                        }
-                    }
-                } else IconButton(onClick = onOpenSettings) {
-                    Icon(Icons.Default.Settings, contentDescription = "Settings", tint = Muted)
-                }
-            }
-            if (status.isNotBlank() && status != "Done") Text(status, color = if (status.startsWith("Gemini API") || status.contains("API key", true)) Terracotta else Muted, fontSize = 12.sp)
-        }
-        item(key = "calendar-strip") {
-            LazyRow(state = dayListState, horizontalArrangement = Arrangement.spacedBy(4.dp), contentPadding = PaddingValues(vertical = 1.dp)) {
-                items(dates) { date ->
-                    val day = LocalDate.parse(date)
-                    val isToday = date == today
-                    val isActive = date == activeDate
-                    Surface(
-                        color = if (isActive) PanelRaised else Panel,
-                        shape = RoundedCornerShape(14.dp),
-                        border = if (isActive || isToday) androidx.compose.foundation.BorderStroke(1.dp, Olive.copy(alpha = if (isActive) 0.7f else 0.35f)) else null,
-                        modifier = Modifier.width(44.dp).clickable { onFocusDate(date) }
-                    ) {
-                        Column(Modifier.padding(vertical = 7.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(day.format(DateTimeFormatter.ofPattern("EEEEE")), color = if (isActive || isToday) Olive else Muted, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                            Text(day.dayOfMonth.toString(), color = Ink, fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium, fontSize = 15.sp)
-                        }
-                    }
-                }
-            }
-        }
-        if (dayMeals.isEmpty()) item(key = "empty-day-$activeDate") {
-            Surface(color = Panel, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
-                Row(Modifier.padding(16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.CalendarMonth, contentDescription = null, tint = Olive)
-                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text("Nothing planned for ${LocalDate.parse(activeDate).format(DateTimeFormatter.ofPattern("EEE, MMM d"))}", fontWeight = FontWeight.Medium)
-                        if (canCopyPreviousWeek && !weekHasMeals) {
-                            TextButton(onClick = onCopyPreviousWeek, enabled = !busy) { Text("Copy previous week") }
-                        } else Text("Use Generate above to fill this week.", color = Muted, fontSize = 13.sp)
-                    }
-                }
-            }
-        } else {
-            item(key = "daily-nutrients-portions-$activeDate") {
-                DailyNutritionAndPortionsCard(familyMembers, dayMeals)
-            }
-        }
-        items(dayMeals, key = { it.id }) { meal ->
-            MealCard(
-                meal = meal,
-                expanded = meal.id in expanded,
-                familyMembers = familyMembers,
-                dayMeals = dayMeals,
-                onExpand = { onToggleExpanded(meal.id) },
-                onCook = { onCook(meal) },
-                onReplace = { onReplace(meal) },
-                onSaveRecipe = { onSaveRecipe(meal) },
-                busy = busy
-            )
-        }
-        if (hasSharedContext) item(key = "shared-context") {
-            Text("Shared text will guide this plan.", color = Muted, fontSize = 12.sp)
-        }
-        item { Spacer(Modifier.height(8.dp)) }
-    }
-}
-
-@Composable
 private fun DateSelector(dates: List<String>, selected: Set<String>, onChange: (Set<String>) -> Unit) {
     Column {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1612,66 +1632,6 @@ private fun DateSelector(dates: List<String>, selected: Set<String>, onChange: (
                     }
                 }
             }
-    }
-}
-
-@Composable
-private fun MealCard(
-    meal: Meal,
-    expanded: Boolean,
-    familyMembers: List<FamilyMember>,
-    dayMeals: List<Meal>,
-    onExpand: () -> Unit,
-    onCook: () -> Unit,
-    onReplace: () -> Unit,
-    onSaveRecipe: () -> Unit,
-    busy: Boolean
-) {
-    val year = LocalDate.now().year
-    val portionLine = remember(familyMembers, meal, dayMeals, year) {
-        mealPortionSummaryLine(familyMembers, meal, dayMeals, year)
-    }
-    val hasExtraPortions = portionLine.isNotBlank() && portionLine != "1 serving each" && !portionLine.endsWith(": 1 serving")
-
-    Surface(shape = RoundedCornerShape(16.dp), color = Panel, modifier = Modifier.fillMaxWidth().clickable(onClick = onExpand)) {
-        Column {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(meal.type.uppercase(), fontSize = 10.sp, color = Muted, fontWeight = FontWeight.Medium, letterSpacing = 0.8.sp)
-                        if (!expanded && hasExtraPortions) {
-                            Text("·  $portionLine", fontSize = 11.sp, color = Olive, fontWeight = FontWeight.Medium)
-                        }
-                    }
-                    Text(meal.title, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Ink, maxLines = if (expanded) 2 else 1)
-                    if (!expanded && meal.calories > 0) {
-                        Text("${meal.calories} kcal · ${meal.protein}g P · ${meal.fiber}g fib", fontSize = 12.sp, color = Muted, maxLines = 1)
-                    }
-                }
-            }
-            if (expanded) {
-                Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                    if (meal.summary.isNotBlank() && meal.summary != "Saved recipe") {
-                        Text(meal.summary, color = Muted, fontSize = 13.sp)
-                    }
-                    if (meal.calories > 0) {
-                        Text(
-                            "${meal.calories} kcal · ${meal.protein}g P · ${meal.carbs}g C · ${meal.fat}g F · ${meal.fiber}g fib",
-                            color = Muted,
-                            fontSize = 12.sp
-                        )
-                    }
-                    MealFamilyPortionsBox(familyMembers, meal, dayMeals)
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        if (meal.ingredients.isNotEmpty()) TextButton(onClick = onCook) { Text("Open") }
-                        TextButton(onClick = onReplace, enabled = !busy) { Text("Replace") }
-                        if (meal.recipeId == null && meal.ingredients.isNotEmpty() && meal.steps.isNotEmpty()) {
-                            TextButton(onClick = onSaveRecipe, enabled = !busy) { Text("Save") }
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -2163,9 +2123,10 @@ private fun RecipesScreen(
 
 
 @Composable
-private fun ShoppingScreen(modifier: Modifier, plan: List<Meal>, selected: Set<String>, shopping: ShoppingListSnapshot,
+private fun ShoppingScreen(modifier: Modifier, plan: List<Meal>, selected: Set<String>, selectedMealTypes: Set<String>, shopping: ShoppingListSnapshot,
                            busy: Boolean, status: String, outOfDate: Boolean,
-                           onSelectDates: (Set<String>) -> Unit, onGenerate: () -> Unit, onOpenPlan: () -> Unit,
+                           onSelectDates: (Set<String>) -> Unit, onSelectMealTypes: (Set<String>) -> Unit,
+                           onGenerate: () -> Unit, onOpenPlan: () -> Unit,
                            onOpenMeal: (Meal) -> Unit,
                            onToggleItem: (String) -> Unit, onEditItem: (String?, String?) -> Unit) {
     val shoppingText = shopping.text
@@ -2246,10 +2207,30 @@ private fun ShoppingScreen(modifier: Modifier, plan: List<Meal>, selected: Set<S
                 }
             }
         } else if (dates.isNotEmpty()) {
+            item(key = "shop-meal-type-chips") {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(allMealTypes) { type ->
+                        val active = type in selectedMealTypes
+                        FilterChip(
+                            selected = active,
+                            onClick = {
+                                val next = if (active) {
+                                    if (selectedMealTypes.size > 1) selectedMealTypes - type else selectedMealTypes
+                                } else selectedMealTypes + type
+                                onSelectMealTypes(next)
+                            },
+                            label = { Text(type, fontSize = 12.sp) }
+                        )
+                    }
+                }
+            }
             if (hasList) {
                 item {
+                    val typeNote = if (selectedMealTypes.size < allMealTypes.size) {
+                        " · ${allMealTypes.filter { it in selectedMealTypes }.joinToString(", ")}"
+                    } else ""
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("${selected.size} days selected", color = Muted, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                        Text("${selected.size} days$typeNote", color = Muted, fontSize = 13.sp, modifier = Modifier.weight(1f))
                         TextButton(onClick = { showDateSelection = !showDateSelection }) {
                             Text(if (showDateSelection) "Done" else "Change days")
                         }
@@ -2316,6 +2297,7 @@ private fun SettingsScreen(modifier: Modifier, hasGeminiKey: Boolean, prompt: St
                            model: GeminiModel, onModelChange: (GeminiModel) -> Unit,
                            onGeminiKeyChange: (String) -> Unit, onPromptChange: (String) -> Unit, onRefineTextChange: (String) -> Unit,
                            onServingsChange: (Int) -> Unit, onUseSharedTextChange: (Boolean) -> Unit, onRefine: () -> Unit,
+                           planViewConfig: PlanViewConfig, onOpenPlanViewOptions: () -> Unit,
                            familyMembers: List<FamilyMember>, onFamilyChange: (List<FamilyMember>) -> Unit,
                            exportStatus: String, onExport: () -> Unit, onImport: () -> Unit, onExportBook: () -> Unit) {
     var showModels by remember { mutableStateOf(false) }
@@ -2345,6 +2327,23 @@ private fun SettingsScreen(modifier: Modifier, hasGeminiKey: Boolean, prompt: St
         }
         HorizontalDivider(color = PanelRaised)
         Text("Planning", fontWeight = FontWeight.SemiBold)
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onOpenPlanViewOptions)
+                .padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("Plan view options", fontWeight = FontWeight.Medium)
+                val visibleSummary = if (planViewConfig.hasHiddenMealTypes) {
+                    planViewConfig.orderedVisibleTypes.joinToString(", ")
+                } else "All meals"
+                val layoutSummary = if (planViewConfig.weekOverview) "Week overview" else "Day view"
+                Text("$visibleSummary · $layoutSummary", color = Muted, fontSize = 12.sp)
+            }
+            Icon(Icons.Default.Tune, contentDescription = "Plan view options", tint = Olive)
+        }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(if (familyMembers.isEmpty()) "Servings" else "Family plan servings", modifier = Modifier.weight(1f), color = Muted)
             if (familyMembers.isEmpty()) {
@@ -2514,12 +2513,4 @@ private fun naturalNameCompare(a: String, b: String): Int {
     return tokensA.size.compareTo(tokensB.size)
 }
 
-private fun mealOrder(type: String) = when (type) { "Breakfast" -> 0; "Lunch" -> 1; "Dinner" -> 2; else -> 3 }
 private fun LocalDate.weekDates() = List(7) { plusDays(it.toLong()).toString() }.toSet()
-private fun weekLabel(dates: List<String>): String {
-    if (dates.isEmpty()) return ""
-    val start = runCatching { LocalDate.parse(dates.first()) }.getOrNull() ?: return ""
-    val end = runCatching { LocalDate.parse(dates.last()) }.getOrNull() ?: return ""
-    return if (start.month == end.month) "${start.format(DateTimeFormatter.ofPattern("MMM d"))} – ${end.dayOfMonth}"
-    else "${start.format(DateTimeFormatter.ofPattern("MMM d"))} – ${end.format(DateTimeFormatter.ofPattern("MMM d"))}"
-}

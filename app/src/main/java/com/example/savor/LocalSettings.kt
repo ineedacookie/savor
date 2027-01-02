@@ -55,6 +55,25 @@ class LocalSettings(context: Context) {
     var useSharedTextForPlanning: Boolean
         get() = prefs.getBoolean("share_to_plan", true)
         set(value) { prefs.edit().putBoolean("share_to_plan", value).apply() }
+    var visibleMealTypes: Set<String>
+        get() {
+            val raw = prefs.getString("visible_meal_types", null) ?: return allMealTypes.toSet()
+            val parsed = raw.split(',').map(String::trim).filter { it in allMealTypes }.toSet()
+            return parsed.ifEmpty { allMealTypes.toSet() }
+        }
+        set(value) {
+            val normalized = allMealTypes.filter { it in value }.ifEmpty { allMealTypes }
+            prefs.edit().putString("visible_meal_types", normalized.joinToString(",")).apply()
+        }
+    var planWeekOverview: Boolean
+        get() = prefs.getBoolean("plan_week_overview", false)
+        set(value) { prefs.edit().putBoolean("plan_week_overview", value).apply() }
+    var showPlanMacrosOnCards: Boolean
+        get() = prefs.getBoolean("plan_card_macros", true)
+        set(value) { prefs.edit().putBoolean("plan_card_macros", value).apply() }
+    var showPlanDailyTargets: Boolean
+        get() = prefs.getBoolean("plan_daily_targets", true)
+        set(value) { prefs.edit().putBoolean("plan_daily_targets", value).apply() }
     private fun secretKey(): SecretKey {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         (store.getKey(keyAlias, null) as? SecretKey)?.let { return it }

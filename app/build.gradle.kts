@@ -12,8 +12,8 @@ android {
         applicationId = "com.example.savor"
         minSdk = 26
         targetSdk = 35
-        versionCode = 8
-        versionName = "1.7.1"
+        versionCode = 9
+        versionName = "1.8.0"
     }
 
     val ciKeystorePath = System.getenv("SIGNING_KEYSTORE_PATH")

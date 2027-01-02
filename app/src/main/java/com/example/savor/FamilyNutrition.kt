@@ -150,10 +150,10 @@ internal fun List<FamilyMember>.baseOneServingDailyTargets(year: Int): Nutrition
 }
 
 /**
- * Allocates whole integer servings (1, 2, or 3) per meal for each family member.
- * Everyone starts with 1 serving of each meal. If a member's daily calorie target is higher
- * and adding +1 whole serving of a snack or meal brings them strictly closer to their target,
- * whole extra servings are added cleanly.
+ * Allocates whole integer servings (1 or 2) per meal for each family member.
+ * The lowest-target adult always stays at 1 serving of each meal. Higher-target members only
+ * receive +1 extra serving (max 2 per slot) when their target exceeds the household base by ≥140 kcal
+ * and adding +1 serving brings them closer to their personal target without overshooting.
  */
 internal fun List<FamilyMember>.allocateWholeServings(
     year: Int,
@@ -161,23 +161,39 @@ internal fun List<FamilyMember>.allocateWholeServings(
 ): List<MemberWholePortions> {
     if (isEmpty()) return emptyList()
     val fullDay = dayMeals.size >= 3 && dayMeals.sumOf { it.calories } >= 700
+    val minTarget = mapNotNull { it.nutritionTargets(year)?.calories }.minOrNull()
+    val baseDayCalories = dayMeals.sumOf { it.calories }
+
     return map { member ->
         val targets = member.nutritionTargets(year)
         val counts = dayMeals.associate { it.id to 1 }.toMutableMap()
-        if (fullDay && targets != null) {
-            var currentCalories = dayMeals.sumOf { it.calories }
-            repeat(4) {
+        val gapFromBase = if (targets != null && minTarget != null) targets.calories - minTarget else 0
+        if (fullDay && targets != null && gapFromBase >= 140) {
+            var currentCalories = baseDayCalories
+            var extraCaloriesAdded = 0
+            repeat(3) {
                 val currentError = abs(targets.calories - currentCalories)
                 val bestExtra = dayMeals
-                    .filter { it.calories > 0 && (counts[it.id] ?: 1) < 3 }
-                    .minByOrNull { candidate -> abs(targets.calories - (currentCalories + candidate.calories)) }
+                    .filter { candidate ->
+                        candidate.calories in 80..650 &&
+                            (counts[candidate.id] ?: 1) < 2 &&
+                            extraCaloriesAdded + candidate.calories <= gapFromBase + 90 &&
+                            currentCalories + candidate.calories <= targets.calories + 85
+                    }
+                    .minByOrNull { candidate ->
+                        val err = abs(targets.calories - (currentCalories + candidate.calories))
+                        // Slight preference for Snack or Lunch when calorie fit is similar
+                        val slotBias = if (candidate.type == "Snack") -12 else if (candidate.type == "Lunch") -6 else 0
+                        err + slotBias
+                    }
                 if (bestExtra != null) {
                     val newError = abs(targets.calories - (currentCalories + bestExtra.calories))
-                    if (newError < currentError) {
+                    if (newError + 25 < currentError) {
                         counts[bestExtra.id] = (counts[bestExtra.id] ?: 1) + 1
                         currentCalories += bestExtra.calories
+                        extraCaloriesAdded += bestExtra.calories
                     } else return@repeat
-                }
+                } else return@repeat
             }
         }
         MemberWholePortions(member, targets, counts)

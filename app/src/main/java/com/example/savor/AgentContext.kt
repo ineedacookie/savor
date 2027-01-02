@@ -151,7 +151,11 @@ internal interface AgentAppBridge {
         stylePrompt: String? = null,
         servings: Int? = null,
         useSharedText: Boolean? = null,
-        useRecentContext: Boolean? = null
+        useRecentContext: Boolean? = null,
+        visibleMealTypes: Set<String>? = null,
+        planWeekOverview: Boolean? = null,
+        showPlanCardMacros: Boolean? = null,
+        showPlanDailyTargets: Boolean? = null
     )
     suspend fun applyCookingRevision(revised: Meal): String
     suspend fun openCookingMeal(meal: Meal, stepByStep: Boolean = false): String

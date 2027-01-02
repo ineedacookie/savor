@@ -111,6 +111,14 @@ data class BookNote(
     }
 }
 
+internal val allMealTypes = listOf("Breakfast", "Lunch", "Dinner", "Snack")
+internal fun mealOrder(type: String): Int = when (type) {
+    "Breakfast" -> 0
+    "Lunch" -> 1
+    "Dinner" -> 2
+    else -> 3
+}
+
 data class Meal(
     val id: String,
     val date: String,
@@ -132,7 +140,8 @@ data class Meal(
     val servingOverride: Int? = null,
     val estimatedNutrition: Set<String> = emptySet(),
     val reportedZeroNutrition: Set<String> = emptySet(),
-    val servingSize: String = ""
+    val servingSize: String = "",
+    val locked: Boolean = false
 ) {
     val servingCount: Int get() = servingOverride ?: servings
 
@@ -149,6 +158,7 @@ data class Meal(
         put("servings", servings)
         put("servingOverride", servingOverride)
         if (servingSize.isNotBlank()) put("servingSize", servingSize)
+        if (locked) put("locked", true)
     }
 
     companion object {
@@ -165,7 +175,8 @@ data class Meal(
             servingOverride = json.optInt("servingOverride").takeIf { it > 0 },
             estimatedNutrition = json.optJSONArray("estimatedNutrition").toStrings().toSet(),
             reportedZeroNutrition = json.optJSONArray("reportedZeroNutrition").toStrings().toSet(),
-            servingSize = json.optString("servingSize").trim()
+            servingSize = json.optString("servingSize").trim(),
+            locked = json.optBoolean("locked", false)
         )
     }
 }
